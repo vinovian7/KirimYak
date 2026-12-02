@@ -80,7 +80,7 @@ jobs:
       - name: Setup Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -88,18 +88,42 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Initialize & Build Android APK
+      - name: Initialize Android Project & Configure Release Signing
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
           cargo tauri android init --ci
-          cargo tauri android build --apk --debug
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          gradle_file = Path("src-tauri/gen/android/app/build.gradle.kts")
+          content = gradle_file.read_text(encoding="utf-8")
+          target = 'getByName("release") {'
+          signing_line = '            signingConfig = signingConfigs.getByName("debug")'
+
+          if target in content:
+              after = content.split(target, 1)[1]
+              release_block = after.split("}", 1)[0]
+              if "signingConfig" not in release_block:
+                  content = content.replace(target, f"{target}\n{signing_line}", 1)
+                  gradle_file.write_text(content, encoding="utf-8")
+                  print("Configured debug signingConfig for release APK in build.gradle.kts")
+              else:
+                  print("Release signingConfig already configured")
+          else:
+              print("Warning: getByName(\"release\") block not found in build.gradle.kts")
+          EOF
+
+      - name: Build Android Release APK (aarch64)
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
+        run: cargo tauri android build --apk --target aarch64
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: kirimyak-android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
