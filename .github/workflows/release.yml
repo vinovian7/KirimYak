@@ -43,6 +43,8 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
 
       - name: Build Tauri bundle
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: cargo tauri build --target ${{ matrix.target }}
 
       - name: Upload bundle artifacts
@@ -50,7 +52,11 @@ jobs:
         with:
           name: kirimyak-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/release/bundle/**/*
+            target/${{ matrix.target }}/release/bundle/**/*.exe
+            target/${{ matrix.target }}/release/bundle/**/*.msi
+            target/${{ matrix.target }}/release/bundle/**/*.AppImage
+            target/${{ matrix.target }}/release/bundle/**/*.deb
+            target/${{ matrix.target }}/release/bundle/**/*.dmg
 
   build-android:
     runs-on: ubuntu-22.04
@@ -72,7 +78,10 @@ jobs:
       - name: Setup Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
@@ -82,10 +91,27 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
           cargo tauri android init --ci
-          cargo tauri android build --apk
+          cargo tauri android build --apk --debug
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: kirimyak-android-apk
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-desktop, build-android]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/**/*
