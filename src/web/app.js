@@ -1,0 +1,475 @@
+(() => {
+  const state = {
+    token: null,
+    currentPath: "",
+    entries: [],
+    selected: new Set(),
+    eventSource: null,
+  };
+
+  const els = {
+    tlsPill: document.getElementById("tls-pill"),
+    logoutBtn: document.getElementById("logout-btn"),
+    subtitle: document.getElementById("session-subtitle"),
+    authView: document.getElementById("auth-view"),
+    authForm: document.getElementById("auth-form"),
+    pinInput: document.getElementById("pin-input"),
+    authError: document.getElementById("auth-error"),
+    workspaceView: document.getElementById("workspace-view"),
+    breadcrumbs: document.getElementById("breadcrumbs"),
+    fileList: document.getElementById("file-list"),
+    searchInput: document.getElementById("search-input"),
+    selectAll: document.getElementById("select-all-checkbox"),
+    zipBtn: document.getElementById("zip-btn"),
+    selectedCount: document.getElementById("selected-count"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    mkdirBtn: document.getElementById("mkdir-btn"),
+    fileInput: document.getElementById("file-input"),
+    dropzone: document.getElementById("dropzone"),
+    progressWrap: document.getElementById("upload-progress-wrap"),
+    progressFill: document.getElementById("upload-progress-fill"),
+    progressText: document.getElementById("upload-progress-text"),
+    clipboardText: document.getElementById("clipboard-text"),
+    clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
+    clipboardSendBtn: document.getElementById("clipboard-send-btn"),
+    clipboardMeta: document.getElementById("clipboard-meta"),
+    toast: document.getElementById("toast"),
+  };
+
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => els.toast.classList.add("hidden"), 3600);
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function authHeaders() {
+    return state.token ? { Authorization: `Bearer ${state.token}` } : {};
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = { ...authHeaders(), ...(options.headers || {}) };
+    const res = await fetch(url, { ...options, headers, credentials: "same-origin" });
+    if (res.status === 401) {
+      enterAuthView();
+      throw new Error("Sesi tidak valid atau telah berakhir.");
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body.error) msg = body.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return res;
+  }
+
+  function enterAuthView() {
+    state.token = null;
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    els.workspaceView.classList.add("hidden");
+    els.logoutBtn.classList.add("hidden");
+    els.authView.classList.remove("hidden");
+  }
+
+  async function enterWorkspace() {
+    els.authView.classList.add("hidden");
+    els.workspaceView.classList.remove("hidden");
+    els.logoutBtn.classList.remove("hidden");
+    try {
+      const res = await apiFetch("/api/session");
+      const info = await res.json();
+      els.subtitle.textContent = `Terhubung ke folder: ${info.root_name}`;
+    } catch (_) {}
+    await loadDirectory("");
+    connectClipboardEvents();
+  }
+
+  async function init() {
+    const params = new URLSearchParams(window.location.search);
+    const urlToken = params.get("token");
+    if (urlToken) {
+      state.token = urlToken;
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    const healthRes = await fetch("/api/health");
+    const health = await healthRes.json();
+    els.tlsPill.textContent = health.tls ? "HTTPS Ephemeral" : "LAN HTTP";
+    els.tlsPill.className = health.tls ? "pill pill-ok" : "pill pill-neutral";
+
+    if (!health.pin_required && state.token) {
+      try {
+        await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: state.token }),
+        });
+        await enterWorkspace();
+        return;
+      } catch (_) {}
+    }
+
+    // Check if already holding a valid session cookie
+    try {
+      const check = await fetch("/api/session", {
+        headers: authHeaders(),
+        credentials: "same-origin",
+      });
+      if (check.ok) {
+        await enterWorkspace();
+        return;
+      }
+    } catch (_) {}
+
+    enterAuthView();
+  }
+
+  els.authForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.authError.classList.add("hidden");
+    const pin = els.pinInput.value.trim();
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ token: state.token, pin }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "PIN atau token salah");
+      }
+      state.token = data.token;
+      els.pinInput.value = "";
+      await enterWorkspace();
+    } catch (err) {
+      els.authError.textContent = err.message;
+      els.authError.classList.remove("hidden");
+    }
+  });
+
+  els.logoutBtn.addEventListener("click", async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    enterAuthView();
+  });
+
+  async function loadDirectory(relPath) {
+    state.currentPath = relPath;
+    state.selected.clear();
+    updateSelectionUI();
+
+    const res = await apiFetch(`/api/files?path=${encodeURIComponent(relPath)}`);
+    const data = await res.json();
+    state.entries = data.entries || [];
+    renderBreadcrumbs(data.root_name, data.current_path);
+    renderFileList();
+  }
+
+  function renderBreadcrumbs(rootName, currentPath) {
+    els.breadcrumbs.innerHTML = "";
+    const makeCrumb = (label, target) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "crumb-btn";
+      btn.textContent = label;
+      btn.onclick = () => loadDirectory(target);
+      return btn;
+    };
+
+    els.breadcrumbs.appendChild(makeCrumb(rootName || "Root", ""));
+    if (!currentPath) return;
+
+    let acc = "";
+    for (const part of currentPath.split("/").filter(Boolean)) {
+      acc = acc ? `${acc}/${part}` : part;
+      const sep = document.createElement("span");
+      sep.textContent = "/";
+      sep.className = "muted";
+      els.breadcrumbs.appendChild(sep);
+      els.breadcrumbs.appendChild(makeCrumb(part, acc));
+    }
+  }
+
+  function updateSelectionUI() {
+    const count = state.selected.size;
+    els.selectedCount.textContent = String(count);
+    els.zipBtn.classList.toggle("hidden", count === 0);
+  }
+
+  function renderFileList() {
+    const query = els.searchInput.value.trim().toLowerCase();
+    const filtered = state.entries.filter((item) =>
+      item.name.toLowerCase().includes(query)
+    );
+
+    els.fileList.innerHTML = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "Folder ini kosong.";
+      els.fileList.appendChild(empty);
+      return;
+    }
+
+    for (const item of filtered) {
+      const row = document.createElement("div");
+      row.className = "file-row";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "file-check";
+      cb.checked = state.selected.has(item.path);
+      cb.onchange = () => {
+        if (cb.checked) state.selected.add(item.path);
+        else state.selected.delete(item.path);
+        updateSelectionUI();
+      };
+
+      const main = document.createElement("div");
+      main.className = "file-main";
+      main.onclick = () => {
+        if (item.is_dir) {
+          loadDirectory(item.path);
+        } else {
+          triggerDownload(item.path);
+        }
+      };
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "file-name";
+      nameEl.textContent = `${item.is_dir ? "📁" : "📄"} ${item.name}`;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "file-meta";
+      metaEl.textContent = item.is_dir
+        ? "Folder"
+        : `${formatBytes(item.size)} • ${item.mime_type}`;
+
+      main.appendChild(nameEl);
+      main.appendChild(metaEl);
+
+      const actions = document.createElement("div");
+      actions.className = "file-actions";
+
+      if (item.is_dir) {
+        const zipOne = document.createElement("button");
+        zipOne.type = "button";
+        zipOne.className = "btn btn-ghost btn-sm";
+        zipOne.textContent = "ZIP";
+        zipOne.onclick = () => downloadZip([item.path]);
+        actions.appendChild(zipOne);
+      } else {
+        const hashBtn = document.createElement("button");
+        hashBtn.type = "button";
+        hashBtn.className = "btn btn-ghost btn-sm";
+        hashBtn.textContent = "SHA-256";
+        hashBtn.onclick = async () => {
+          try {
+            const res = await apiFetch(
+              `/api/checksum?path=${encodeURIComponent(item.path)}`
+            );
+            const data = await res.json();
+            showToast(`SHA-256 (${item.name}): ${data.sha256.slice(0, 16)}…`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn btn-primary btn-sm";
+        dlBtn.textContent = "Unduh";
+        dlBtn.onclick = () => triggerDownload(item.path);
+
+        actions.appendChild(hashBtn);
+        actions.appendChild(dlBtn);
+      }
+
+      row.appendChild(cb);
+      row.appendChild(main);
+      row.appendChild(actions);
+      els.fileList.appendChild(row);
+    }
+  }
+
+  function triggerDownload(relPath) {
+    const tok = state.token ? `&token=${encodeURIComponent(state.token)}` : "";
+    window.location.href = `/api/download?path=${encodeURIComponent(relPath)}${tok}`;
+  }
+
+  async function downloadZip(paths) {
+    try {
+      showToast("Membuat arsip ZIP secara streaming…");
+      const res = await apiFetch("/api/download-zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "KirimYak-bundle.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showToast(`Gagal membuat ZIP: ${err.message}`);
+    }
+  }
+
+  function uploadFiles(files) {
+    if (!files || files.length === 0) return;
+    const form = new FormData();
+    for (const f of files) {
+      form.append("file", f, f.name);
+    }
+
+    els.progressWrap.classList.remove("hidden");
+    els.progressFill.style.width = "0%";
+    els.progressText.textContent = "0%";
+
+    const xhr = new XMLHttpRequest();
+    const tok = state.token ? `&token=${encodeURIComponent(state.token)}` : "";
+    xhr.open("POST", `/api/upload?path=${encodeURIComponent(state.currentPath)}${tok}`);
+    xhr.withCredentials = true;
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        els.progressFill.style.width = `${pct}%`;
+        els.progressText.textContent = `${pct}% (${formatBytes(e.loaded)} / ${formatBytes(e.total)})`;
+      }
+    };
+
+    xhr.onload = async () => {
+      els.progressWrap.classList.add("hidden");
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const data = JSON.parse(xhr.responseText);
+        const count = data.uploaded?.length || 0;
+        const firstHash = data.uploaded?.[0]?.sha256?.slice(0, 12) || "";
+        showToast(`Berhasil unggah ${count} file (SHA-256: ${firstHash}…)`);
+        await loadDirectory(state.currentPath);
+      } else {
+        showToast(`Upload gagal (${xhr.status})`);
+      }
+    };
+
+    xhr.onerror = () => {
+      els.progressWrap.classList.add("hidden");
+      showToast("Koneksi terputus saat mengunggah.");
+    };
+
+    xhr.send(form);
+  }
+
+  function connectClipboardEvents() {
+    if (state.eventSource) state.eventSource.close();
+    const tok = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+    const es = new EventSource(`/api/clipboard/events${tok}`, { withCredentials: true });
+    es.addEventListener("clipboard", (ev) => {
+      try {
+        const entry = JSON.parse(ev.data);
+        if (document.activeElement !== els.clipboardText) {
+          els.clipboardText.value = entry.text || "";
+        }
+        els.clipboardMeta.textContent = entry.text
+          ? `Terakhir diperbarui oleh ${entry.source} (#${entry.sequence})`
+          : "Belum ada teks clipboard.";
+      } catch (_) {}
+    });
+    state.eventSource = es;
+  }
+
+  els.searchInput.addEventListener("input", renderFileList);
+
+  els.selectAll.addEventListener("change", () => {
+    if (els.selectAll.checked) {
+      for (const e of state.entries) state.selected.add(e.path);
+    } else {
+      state.selected.clear();
+    }
+    updateSelectionUI();
+    renderFileList();
+  });
+
+  els.zipBtn.addEventListener("click", () => {
+    downloadZip(Array.from(state.selected));
+  });
+
+  els.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath));
+
+  els.mkdirBtn.addEventListener("click", async () => {
+    const name = window.prompt("Nama folder baru:");
+    if (!name || !name.trim()) return;
+    const rel = state.currentPath ? `${state.currentPath}/${name.trim()}` : name.trim();
+    try {
+      await apiFetch("/api/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: rel }),
+      });
+      await loadDirectory(state.currentPath);
+      showToast(`Folder "${name.trim()}" dibuat.`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  els.fileInput.addEventListener("change", () => {
+    uploadFiles(els.fileInput.files);
+    els.fileInput.value = "";
+  });
+
+  els.dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    els.dropzone.classList.add("drag-over");
+  });
+  els.dropzone.addEventListener("dragleave", () => {
+    els.dropzone.classList.remove("drag-over");
+  });
+  els.dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    els.dropzone.classList.remove("drag-over");
+    uploadFiles(e.dataTransfer.files);
+  });
+
+  els.clipboardSendBtn.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/clipboard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: els.clipboardText.value }),
+      });
+      showToast("Clipboard dikirim ke Host!");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  els.clipboardCopyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(els.clipboardText.value);
+      showToast("Teks disalin ke clipboard perangkat ini.");
+    } catch (_) {
+      els.clipboardText.select();
+      document.execCommand("copy");
+      showToast("Teks disalin.");
+    }
+  });
+
+  init().catch((err) => showToast(err.message));
+})();

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KirimYak — Host Control</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="host-shell">
+    <header class="host-header">
+      <div class="brand">
+        <div class="logo-badge">KY</div>
+        <div>
+          <h1>KirimYak Host</h1>
+          <p class="muted">Zero-Friction Cross-Platform File Transfer (Wi-Fi + BLE)</p>
+        </div>
+      </div>
+      <div class="header-status">
+        <span id="server-status-pill" class="pill pill-idle">Server Nonaktif</span>
+      </div>
+    </header>
+
+    <div class="host-grid">
+      <!-- Left Column: Session Config & Controls -->
+      <section class="card stack">
+        <h2>Konfigurasi Sesi Berbagi</h2>
+
+        <div class="field">
+          <span>Folder yang Dibagikan</span>
+          <div class="input-row">
+            <input id="shared-dir-input" type="text" placeholder="Pilih folder untuk dibagikan…" />
+            <button id="browse-dir-btn" class="btn btn-ghost" type="button">Pilih Folder</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <label class="field">
+            <span>Interface Jaringan (Wi-Fi / Hotspot)</span>
+            <select id="interface-select"></select>
+          </label>
+          <label class="field">
+            <span>Port Lokal</span>
+            <input id="port-input" type="number" min="1024" max="65535" value="8443" />
+          </label>
+        </div>
+
+        <div class="two-col">
+          <label class="field">
+            <span>Auto-Cleanup Idle (detik, 0 = mati)</span>
+            <input id="timeout-input" type="number" min="0" max="86400" value="1800" />
+          </label>
+          <label class="field">
+            <span>PIN Kustom (opsional, 4 digit)</span>
+            <input id="custom-pin-input" type="text" maxlength="4" pattern="[0-9]*" placeholder="Acak otomatis" />
+          </label>
+        </div>
+
+        <div class="toggles">
+          <label class="toggle"><input id="tls-toggle" type="checkbox" checked /> Ephemeral HTTPS (TLS)</label>
+          <label class="toggle"><input id="pin-toggle" type="checkbox" checked /> Wajib PIN 4-Digit</label>
+          <label class="toggle"><input id="mdns-toggle" type="checkbox" checked /> mDNS (kirimyak.local)</label>
+        </div>
+
+        <div class="action-row">
+          <button id="start-btn" class="btn btn-primary" type="button">Mulai Berbagi</button>
+          <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop &amp; Hapus Sesi</button>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="ble-panel">
+          <div class="panel-head">
+            <div>
+              <h3>Bluetooth Low Energy (BLE) &amp; OBEX</h3>
+              <p id="ble-status-text" class="muted small">Memeriksa adaptor BLE…</p>
+            </div>
+            <button id="ble-scan-btn" class="btn btn-ghost btn-sm" type="button">Pindai BLE Sekitar</button>
+          </div>
+          <div id="ble-devices-list" class="ble-list"></div>
+        </div>
+      </section>
+
+      <!-- Middle Column: QR Code & Connection Info -->
+      <section class="card stack qr-section">
+        <h2>Pindai QR Code dari Perangkat Lawan</h2>
+        <div id="qr-container" class="qr-box">
+          <p class="muted">Tekan <strong>Mulai Berbagi</strong> untuk membuat QR Code sesi &amp; sertifikat TLS sementara.</p>
+        </div>
+
+        <div id="session-details" class="session-details hidden">
+          <div class="detail-item">
+            <span class="muted small">URL Sesi (Token)</span>
+            <div class="input-row">
+              <input id="session-url-input" type="text" readonly />
+              <button id="copy-url-btn" class="btn btn-ghost btn-sm" type="button">Salin</button>
+            </div>
+          </div>
+
+          <div class="detail-badges">
+            <div class="stat-box">
+              <span class="muted small">PIN Sesi</span>
+              <strong id="pin-display" class="pin-value">----</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">mDNS Lokal</span>
+              <strong id="mdns-display" class="mono small">-</strong>
+            </div>
+          </div>
+
+          <div class="detail-item">
+            <span class="muted small">TLS Fingerprint (SHA-256)</span>
+            <code id="tls-fp-display" class="fp-code">-</code>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Shared Clipboard & Live Activity Logs -->
+      <section class="card stack">
+        <div class="panel-head">
+          <div>
+            <h3>Shared Clipboard</h3>
+            <p class="muted small">Sinkronisasi teks &amp; tautan dua arah.</p>
+          </div>
+          <button id="sync-os-cb-btn" class="btn btn-ghost btn-sm" type="button">Tempel dari OS</button>
+        </div>
+        <textarea id="host-clipboard-text" rows="4" placeholder="Ketik atau tempel teks untuk dikirim ke browser Client…"></textarea>
+        <div class="action-row">
+          <button id="send-clipboard-btn" class="btn btn-primary btn-sm" type="button">Kirim ke Client</button>
+          <button id="copy-host-cb-btn" class="btn btn-ghost btn-sm" type="button">Salin ke OS</button>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="panel-head">
+          <h3>Log Aktivitas Real-Time</h3>
+          <button id="clear-logs-btn" class="btn btn-ghost btn-sm" type="button">Bersihkan</button>
+        </div>
+        <div id="activity-log" class="activity-log"></div>
+      </section>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

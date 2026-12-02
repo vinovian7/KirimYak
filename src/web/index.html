@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>KirimYak — Web File Manager</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-badge">KY</div>
+        <div>
+          <h1>KirimYak</h1>
+          <p id="session-subtitle" class="muted">Zero-Friction Local File Manager</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="tls-pill" class="pill pill-neutral">Checking…</span>
+        <button id="logout-btn" class="btn btn-ghost hidden" type="button">Keluar</button>
+      </div>
+    </header>
+
+    <!-- Login Gate -->
+    <main id="auth-view" class="card auth-card">
+      <h2>Verifikasi Sesi KirimYak</h2>
+      <p class="muted">Masukkan PIN 4-digit yang tampil di layar Host (atau gunakan tautan QR Code).</p>
+      <form id="auth-form" class="stack">
+        <label class="field">
+          <span>PIN Sesi (4 Digit)</span>
+          <input id="pin-input" type="password" inputmode="numeric" maxlength="4" pattern="[0-9]*" placeholder="••••" autocomplete="one-time-code" />
+        </label>
+        <button class="btn btn-primary" type="submit">Masuk ke File Manager</button>
+        <p id="auth-error" class="error-text hidden"></p>
+      </form>
+    </main>
+
+    <!-- Authenticated Workspace -->
+    <main id="workspace-view" class="workspace hidden">
+      <section class="card">
+        <div class="toolbar">
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+          <div class="toolbar-actions">
+            <button id="refresh-btn" class="btn btn-ghost" type="button">Segarkan</button>
+            <button id="mkdir-btn" class="btn btn-ghost" type="button">+ Folder</button>
+            <button id="zip-btn" class="btn btn-secondary hidden" type="button">Unduh ZIP (<span id="selected-count">0</span>)</button>
+            <label class="btn btn-primary upload-label">
+              Unggah File
+              <input id="file-input" type="file" multiple hidden />
+            </label>
+          </div>
+        </div>
+
+        <!-- Drag & Drop Zone -->
+        <div id="dropzone" class="dropzone">
+          <span>Tarik &amp; lepas foto, video, atau dokumen ke sini untuk mengunggah ke Host</span>
+          <div id="upload-progress-wrap" class="progress-wrap hidden">
+            <div class="progress-bar"><div id="upload-progress-fill" class="progress-fill"></div></div>
+            <span id="upload-progress-text" class="muted">0%</span>
+          </div>
+        </div>
+
+        <div class="filter-row">
+          <input id="search-input" class="search-input" type="search" placeholder="Cari file atau folder di direktori ini…" />
+          <label class="select-all-label">
+            <input id="select-all-checkbox" type="checkbox" />
+            <span>Pilih Semua</span>
+          </label>
+        </div>
+
+        <div id="file-list" class="file-list"></div>
+      </section>
+
+      <!-- Shared Clipboard Two-Way -->
+      <section class="card clipboard-card">
+        <div class="card-header">
+          <div>
+            <h3>Shared Clipboard</h3>
+            <p class="muted">Teks atau tautan tersinkron real-time dengan perangkat Host.</p>
+          </div>
+          <span id="clipboard-sync-badge" class="pill pill-ok">Live</span>
+        </div>
+        <textarea id="clipboard-text" rows="4" placeholder="Tempel teks atau link di sini untuk dikirim ke Host…"></textarea>
+        <div class="clipboard-actions">
+          <button id="clipboard-copy-btn" class="btn btn-ghost" type="button">Salin ke Perangkat Ini</button>
+          <button id="clipboard-send-btn" class="btn btn-primary" type="button">Kirim ke Host</button>
+        </div>
+        <p id="clipboard-meta" class="muted small"></p>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
