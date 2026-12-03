@@ -57,7 +57,10 @@ impl SharedClipboard {
     /// Updates the shared clipboard and notifies all connected SSE/IPC subscribers.
     pub fn set(&self, text: String, source: impl Into<String>) -> ClipboardEntry {
         let entry = {
-            let mut guard = self.state.write().expect("clipboard lock poisoned");
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.sequence += 1;
             guard.text = text;
             guard.source = source.into();

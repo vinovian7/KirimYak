@@ -93,26 +93,7 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
           cargo tauri android init --ci
-          python3 - <<'EOF'
-          from pathlib import Path
-
-          gradle_file = Path("src-tauri/gen/android/app/build.gradle.kts")
-          content = gradle_file.read_text(encoding="utf-8")
-          target = 'getByName("release") {'
-          signing_line = '            signingConfig = signingConfigs.getByName("debug")'
-
-          if target in content:
-              after = content.split(target, 1)[1]
-              release_block = after.split("}", 1)[0]
-              if "signingConfig" not in release_block:
-                  content = content.replace(target, f"{target}\n{signing_line}", 1)
-                  gradle_file.write_text(content, encoding="utf-8")
-                  print("Configured debug signingConfig for release APK in build.gradle.kts")
-              else:
-                  print("Release signingConfig already configured")
-          else:
-              print("Warning: getByName(\"release\") block not found in build.gradle.kts")
-          EOF
+          python3 .github/scripts/configure_android.py
 
       - name: Build Android Release APK (aarch64)
         env:

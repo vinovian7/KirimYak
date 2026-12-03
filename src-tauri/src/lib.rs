@@ -36,6 +36,9 @@ async fn get_host_defaults(app: AppHandle) -> Result<HostDefaults, String> {
     let default_dir = app
         .path()
         .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .or_else(|_| app.path().app_local_data_dir())
+        .or_else(|_| app.path().app_data_dir())
         .or_else(|_| std::env::current_dir())
         .unwrap_or_else(|_| PathBuf::from("."))
         .display()
@@ -129,7 +132,7 @@ async fn scan_ble_peers(duration_ms: Option<u64>) -> Result<Vec<DiscoveredBleDev
 /// Entry point shared across Desktop (Windows/Linux/macOS) and Mobile (Android/iOS).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(HostState {
@@ -142,6 +145,9 @@ pub fn run() {
             set_shared_clipboard,
             scan_ble_peers
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KirimYak Tauri application");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = result {
+        eprintln!("KirimYak Tauri runtime error: {err}");
+    }
 }

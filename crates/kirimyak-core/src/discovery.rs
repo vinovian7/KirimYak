@@ -1,6 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 
+#[cfg(not(target_os = "android"))]
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
+#[cfg(not(target_os = "android"))]
 use btleplug::platform::Manager;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -212,7 +214,20 @@ pub async fn probe_ble_status(
     };
     let payload_hex = hex::encode(payload.encode());
 
-    let (adapter_available, adapter_info, mode) = match Manager::new().await {
+    let (adapter_available, adapter_info, mode) = probe_platform_ble().await;
+
+    BleStatus {
+        adapter_available,
+        adapter_info,
+        advertising_payload_hex: payload_hex,
+        service_uuid: KIRIMYAK_BLE_SERVICE_UUID.to_string(),
+        mode,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn probe_platform_ble() -> (bool, String, String) {
+    match Manager::new().await {
         Ok(manager) => match manager.adapters().await {
             Ok(adapters) if !adapters.is_empty() => {
                 let info = adapters[0]
@@ -226,21 +241,31 @@ pub async fn probe_ble_status(
                 "No Bluetooth Low Energy adapter detected".to_string(),
                 "wifi-only-fallback".to_string(),
             ),
-            Err(err) => (false, format!("BLE adapter query failed: {err}"), "unavailable".to_string()),
+            Err(err) => (
+                false,
+                format!("BLE adapter query failed: {err}"),
+                "unavailable".to_string(),
+            ),
         },
-        Err(err) => (false, format!("BLE manager init failed: {err}"), "unavailable".to_string()),
-    };
-
-    BleStatus {
-        adapter_available,
-        adapter_info,
-        advertising_payload_hex: payload_hex,
-        service_uuid: KIRIMYAK_BLE_SERVICE_UUID.to_string(),
-        mode,
+        Err(err) => (
+            false,
+            format!("BLE manager init failed: {err}"),
+            "unavailable".to_string(),
+        ),
     }
 }
 
+#[cfg(target_os = "android")]
+async fn probe_platform_ble() -> (bool, String, String) {
+    (
+        false,
+        "Android Wi-Fi / QR mode (BLE central requires native Android permission bridge)".to_string(),
+        "android-wifi-primary".to_string(),
+    )
+}
+
 /// Scans nearby Bluetooth Low Energy devices using `btleplug` for smart peer discovery.
+#[cfg(not(target_os = "android"))]
 pub async fn scan_ble_devices(duration_ms: u64) -> Result<Vec<DiscoveredBleDevice>, KirimYakError> {
     let manager = Manager::new()
         .await
@@ -296,6 +321,14 @@ pub async fn scan_ble_devices(duration_ms: u64) -> Result<Vec<DiscoveredBleDevic
     }
 
     Ok(devices)
+}
+
+/// Android fallback for BLE scanning when native `droidplug` JNI bridge is not bundled.
+#[cfg(target_os = "android")]
+pub async fn scan_ble_devices(_duration_ms: u64) -> Result<Vec<DiscoveredBleDevice>, KirimYakError> {
+    Err(KirimYakError::Ble(
+        "Pemindaian BLE tidak aktif di Android tanpa native Bluetooth bridge; gunakan QR Code atau mDNS di Wi-Fi/Hotspot.".to_string(),
+    ))
 }
 
 /// OBEX (Object Exchange) fallback opcodes for transferring small files when Wi-Fi LAN is unavailable.
