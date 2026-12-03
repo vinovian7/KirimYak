@@ -17,6 +17,28 @@ struct HostDefaults {
     default_dir: String,
     interfaces: Vec<NetworkInterfaceInfo>,
     ble_info: String,
+    is_android: bool,
+}
+
+#[derive(Serialize)]
+struct QuickDirectory {
+    label: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct DirectoryOption {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct HostDirectoryListing {
+    current_path: String,
+    parent_path: Option<String>,
+    subdirs: Vec<DirectoryOption>,
+    file_count: usize,
+    quick_paths: Vec<QuickDirectory>,
 }
 
 #[derive(Deserialize)]
@@ -31,18 +53,84 @@ struct StartSharingRequest {
     idle_timeout_secs: u64,
 }
 
-#[tauri::command]
-async fn get_host_defaults(app: AppHandle) -> Result<HostDefaults, String> {
-    let default_dir = app
-        .path()
+fn resolve_default_share_dir(app: &AppHandle) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let public_download = PathBuf::from("/storage/emulated/0/Download");
+        if public_download.is_dir() {
+            return public_download;
+        }
+        if let Ok(home) = app.path().home_dir() {
+            let home_dl = home.join("Download");
+            if home_dl.is_dir() {
+                return home_dl;
+            }
+            if home.is_dir() {
+                return home;
+            }
+        }
+    }
+
+    app.path()
         .download_dir()
         .or_else(|_| app.path().document_dir())
         .or_else(|_| app.path().app_local_data_dir())
         .or_else(|_| app.path().app_data_dir())
         .or_else(|_| std::env::current_dir())
         .unwrap_or_else(|_| PathBuf::from("."))
-        .display()
-        .to_string();
+}
+
+fn build_quick_paths(app: &AppHandle) -> Vec<QuickDirectory> {
+    let mut items = Vec::new();
+    let mut push_if_exists = |label: &str, path: PathBuf| {
+        if path.is_dir() {
+            let p_str = path.display().to_string();
+            if !items.iter().any(|existing: &QuickDirectory| existing.path == p_str) {
+                items.push(QuickDirectory {
+                    label: label.to_string(),
+                    path: p_str,
+                });
+            }
+        }
+    };
+
+    #[cfg(target_os = "android")]
+    {
+        push_if_exists("Download", PathBuf::from("/storage/emulated/0/Download"));
+        push_if_exists("Documents", PathBuf::from("/storage/emulated/0/Documents"));
+        push_if_exists("Pictures", PathBuf::from("/storage/emulated/0/Pictures"));
+        push_if_exists("DCIM", PathBuf::from("/storage/emulated/0/DCIM"));
+        push_if_exists("Penyimpanan Internal", PathBuf::from("/storage/emulated/0"));
+        if let Ok(home) = app.path().home_dir() {
+            push_if_exists("Home Storage", home);
+        }
+        if let Ok(dl) = app.path().download_dir() {
+            push_if_exists("Folder Aplikasi", dl);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(dl) = app.path().download_dir() {
+            push_if_exists("Downloads", dl);
+        }
+        if let Ok(doc) = app.path().document_dir() {
+            push_if_exists("Documents", doc);
+        }
+        if let Ok(desk) = app.path().desktop_dir() {
+            push_if_exists("Desktop", desk);
+        }
+        if let Ok(home) = app.path().home_dir() {
+            push_if_exists("Home", home);
+        }
+    }
+
+    items
+}
+
+#[tauri::command]
+async fn get_host_defaults(app: AppHandle) -> Result<HostDefaults, String> {
+    let default_dir = resolve_default_share_dir(&app).display().to_string();
 
     let interfaces = detect_local_ips();
     let primary_ip = interfaces
@@ -55,6 +143,68 @@ async fn get_host_defaults(app: AppHandle) -> Result<HostDefaults, String> {
         default_dir,
         interfaces,
         ble_info: format!("{} ({})", ble.adapter_info, ble.mode),
+        is_android: cfg!(target_os = "android"),
+    })
+}
+
+#[tauri::command]
+async fn list_host_directories(
+    app: AppHandle,
+    path: Option<String>,
+) -> Result<HostDirectoryListing, String> {
+    let target = match path {
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => resolve_default_share_dir(&app),
+    };
+
+    if !target.is_dir() {
+        return Err(format!("Folder tidak ditemukan: {}", target.display()));
+    }
+
+    let mut subdirs = Vec::new();
+    let mut file_count = 0usize;
+
+    let mut entries = tokio::fs::read_dir(&target)
+        .await
+        .map_err(|e| format!("Tidak dapat membuka folder {}: {e}", target.display()))?;
+
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        let Ok(ft) = entry.file_type().await else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let is_dir = if ft.is_symlink() {
+            tokio::fs::metadata(&entry_path)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        } else {
+            ft.is_dir()
+        };
+
+        if is_dir {
+            subdirs.push(DirectoryOption {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry_path.display().to_string(),
+            });
+        } else {
+            file_count += 1;
+        }
+    }
+
+    subdirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let parent_path = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.display().to_string());
+
+    Ok(HostDirectoryListing {
+        current_path: target.display().to_string(),
+        parent_path,
+        subdirs,
+        file_count,
+        quick_paths: build_quick_paths(&app),
     })
 }
 
@@ -140,6 +290,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_host_defaults,
+            list_host_directories,
             start_sharing,
             stop_sharing,
             set_shared_clipboard,

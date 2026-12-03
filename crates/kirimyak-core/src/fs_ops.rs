@@ -60,23 +60,42 @@ pub async fn list_directory(
     let mut entries = Vec::new();
 
     while let Some(entry) = read_dir.next_entry().await? {
-        let meta = match entry.metadata().await {
-            Ok(m) => m,
+        let entry_path = entry.path();
+        let file_type = match entry.file_type().await {
+            Ok(ft) => ft,
             Err(_) => continue,
         };
-        let entry_path = entry.path();
-        // Verify symlinked entries cannot point outside shared root.
-        let Ok(canonical) = std::fs::canonicalize(&entry_path) else {
-            continue;
-        };
-        if !canonical.starts_with(guard.root()) {
-            continue;
-        }
 
-        let is_dir = canonical.is_dir();
+        // Only canonicalize symlinks to verify they don't escape shared root;
+        // `target` is already canonicalized inside `guard.root()`.
+        let resolved_path = if file_type.is_symlink() {
+            let Ok(canonical) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !canonical.starts_with(guard.root()) {
+                continue;
+            }
+            canonical
+        } else {
+            target.join(entry.file_name())
+        };
+
+        let meta = tokio::fs::metadata(&resolved_path).await.ok();
+        let is_dir = meta
+            .as_ref()
+            .map(|m| m.is_dir())
+            .unwrap_or_else(|| file_type.is_dir());
         let name = entry.file_name().to_string_lossy().into_owned();
-        let entry_rel = guard.to_relative_string(&canonical)?;
-        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+        let entry_rel = guard.to_relative_string(&resolved_path)?;
+        let modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
         let mime_type = if is_dir {
             "inode/directory".to_string()
         } else {
@@ -90,7 +109,7 @@ pub async fn list_directory(
             name,
             path: entry_rel,
             is_dir,
-            size: if is_dir { 0 } else { meta.len() },
+            size,
             modified,
             mime_type,
         });

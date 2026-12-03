@@ -89,16 +89,15 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
 
       - name: Initialize Android Project & Configure Release Signing
-        env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           cargo tauri android init --ci
           python3 .github/scripts/configure_android.py
 
       - name: Build Android Release APK (aarch64)
-        env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
-        run: cargo tauri android build --apk --target aarch64
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          cargo tauri android build --apk --target aarch64
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

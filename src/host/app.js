@@ -3,10 +3,27 @@
   const invoke = tauri?.core?.invoke;
   const listen = tauri?.event?.listen;
 
+  const appState = {
+    isAndroid: false,
+    pickerPath: "",
+    pickerParent: null,
+  };
+
   const els = {
     statusPill: document.getElementById("server-status-pill"),
+    storageBanner: document.getElementById("storage-permission-banner"),
+    grantStorageBtn: document.getElementById("grant-storage-btn"),
     sharedDir: document.getElementById("shared-dir-input"),
     browseDirBtn: document.getElementById("browse-dir-btn"),
+    pickerModal: document.getElementById("folder-picker-modal"),
+    pickerCloseBtn: document.getElementById("picker-close-btn"),
+    pickerCancelBtn: document.getElementById("picker-cancel-btn"),
+    pickerSelectBtn: document.getElementById("picker-select-btn"),
+    pickerUpBtn: document.getElementById("picker-up-btn"),
+    pickerQuickPaths: document.getElementById("picker-quick-paths"),
+    pickerCurrentPath: document.getElementById("picker-current-path"),
+    pickerStats: document.getElementById("picker-stats"),
+    pickerSubdirs: document.getElementById("picker-subdirs"),
     ifaceSelect: document.getElementById("interface-select"),
     portInput: document.getElementById("port-input"),
     timeoutInput: document.getElementById("timeout-input"),
@@ -50,6 +67,7 @@
 
     try {
       const defaults = await invoke("get_host_defaults");
+      appState.isAndroid = Boolean(defaults.is_android);
       if (defaults.default_dir && !els.sharedDir.value) {
         els.sharedDir.value = defaults.default_dir;
       }
@@ -63,6 +81,7 @@
       if (defaults.ble_info) {
         els.bleStatusText.textContent = defaults.ble_info;
       }
+      refreshStoragePermissionBanner();
     } catch (err) {
       appendLog(`Gagal memuat info jaringan: ${err}`);
     }
@@ -122,7 +141,101 @@
     }
   }
 
+  function refreshStoragePermissionBanner() {
+    const bridge = window.KirimYakAndroid;
+    if (!bridge || typeof bridge.hasStoragePermission !== "function") {
+      els.storageBanner.classList.toggle("hidden", !appState.isAndroid);
+      return;
+    }
+    const granted = Boolean(bridge.hasStoragePermission());
+    els.storageBanner.classList.toggle("hidden", granted);
+  }
+
+  async function openFolderPickerModal(startPath) {
+    if (!invoke) return;
+    els.pickerModal.classList.remove("hidden");
+    await loadFolderPicker(startPath || els.sharedDir.value.trim() || null);
+  }
+
+  async function loadFolderPicker(targetPath) {
+    try {
+      const listing = await invoke("list_host_directories", {
+        path: targetPath || null,
+      });
+      appState.pickerPath = listing.current_path;
+      appState.pickerParent = listing.parent_path || null;
+      els.pickerCurrentPath.value = listing.current_path;
+      els.pickerUpBtn.disabled = !listing.parent_path;
+      els.pickerStats.textContent = `${listing.subdirs.length} subfolder • ${listing.file_count} file terbaca`;
+
+      els.pickerQuickPaths.innerHTML = "";
+      for (const qp of listing.quick_paths || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-ghost btn-sm";
+        btn.textContent = qp.label;
+        btn.onclick = () => loadFolderPicker(qp.path);
+        els.pickerQuickPaths.appendChild(btn);
+      }
+
+      els.pickerSubdirs.innerHTML = "";
+      if (!listing.subdirs.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted small";
+        empty.textContent = "Tidak ada subfolder di direktori ini.";
+        els.pickerSubdirs.appendChild(empty);
+      } else {
+        for (const sub of listing.subdirs) {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "picker-item";
+          item.textContent = `📁 ${sub.name}`;
+          item.onclick = () => loadFolderPicker(sub.path);
+          els.pickerSubdirs.appendChild(item);
+        }
+      }
+    } catch (err) {
+      els.pickerStats.textContent = `Gagal membuka folder: ${err}`;
+    }
+  }
+
+  els.grantStorageBtn.addEventListener("click", () => {
+    const bridge = window.KirimYakAndroid;
+    if (typeof bridge?.requestStoragePermission === "function") {
+      bridge.requestStoragePermission();
+    } else {
+      appendLog("Tidak dapat membuka pengaturan izin penyimpanan Android.");
+    }
+  });
+
+  window.addEventListener("focus", refreshStoragePermissionBanner);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshStoragePermissionBanner();
+  });
+
+  els.pickerCloseBtn.addEventListener("click", () => {
+    els.pickerModal.classList.add("hidden");
+  });
+  els.pickerCancelBtn.addEventListener("click", () => {
+    els.pickerModal.classList.add("hidden");
+  });
+  els.pickerUpBtn.addEventListener("click", () => {
+    if (appState.pickerParent) {
+      loadFolderPicker(appState.pickerParent);
+    }
+  });
+  els.pickerSelectBtn.addEventListener("click", () => {
+    if (appState.pickerPath) {
+      els.sharedDir.value = appState.pickerPath;
+    }
+    els.pickerModal.classList.add("hidden");
+  });
+
   els.browseDirBtn.addEventListener("click", async () => {
+    if (appState.isAndroid || window.KirimYakAndroid) {
+      await openFolderPickerModal(els.sharedDir.value.trim());
+      return;
+    }
     try {
       const selected = await tauri?.dialog?.open({
         directory: true,
@@ -133,12 +246,27 @@
         els.sharedDir.value = selected;
       }
     } catch (err) {
-      appendLog(`Dialog folder error: ${err}`);
+      await openFolderPickerModal(els.sharedDir.value.trim());
+      appendLog(`Menggunakan pemilih folder bawaan: ${err}`);
     }
   });
 
   els.startBtn.addEventListener("click", async () => {
     if (!invoke) return;
+    if (appState.isAndroid || window.KirimYakAndroid) {
+      const bridge = window.KirimYakAndroid;
+      if (typeof bridge?.hasStoragePermission !== "function") {
+        appendLog("Tidak dapat memeriksa izin penyimpanan Android. Perbarui atau instal ulang aplikasi.");
+        refreshStoragePermissionBanner();
+        return;
+      }
+      if (!bridge.hasStoragePermission()) {
+        appendLog('Berbagi dibatalkan: aktifkan izin "Akses semua file" terlebih dahulu.');
+        bridge.requestStoragePermission?.();
+        refreshStoragePermissionBanner();
+        return;
+      }
+    }
     try {
       const session = await invoke("start_sharing", {
         req: {

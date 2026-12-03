@@ -26,6 +26,14 @@
       <section class="card stack">
         <h2>Konfigurasi Sesi Berbagi</h2>
 
+        <div id="storage-permission-banner" class="permission-banner hidden">
+          <div>
+            <strong>Izin Akses File Belum Aktif</strong>
+            <p class="muted small">Tanpa izin "Akses Semua File", Android hanya menampilkan folder dan menyembunyikan file di Download/Dokumen.</p>
+          </div>
+          <button id="grant-storage-btn" class="btn btn-primary btn-sm" type="button">Aktifkan Izin</button>
+        </div>
+
         <div class="field">
           <span>Folder yang Dibagikan</span>
           <div class="input-row">
@@ -140,6 +148,28 @@
       </section>
     </div>
   </div>
+
+  <!-- In-App Folder Picker Modal (Android & fallback) -->
+  <div id="folder-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="picker-title">
+    <div class="modal-card stack">
+      <div class="panel-head">
+        <h3 id="picker-title">Pilih Folder untuk Dibagikan</h3>
+        <button id="picker-close-btn" class="btn btn-ghost btn-sm" type="button">Tutup</button>
+      </div>
+      <div id="picker-quick-paths" class="quick-paths"></div>
+      <div class="input-row">
+        <button id="picker-up-btn" class="btn btn-ghost btn-sm" type="button">↑ Naik</button>
+        <input id="picker-current-path" type="text" readonly />
+      </div>
+      <p id="picker-stats" class="muted small"></p>
+      <div id="picker-subdirs" class="picker-list"></div>
+      <div class="action-row">
+        <button id="picker-cancel-btn" class="btn btn-ghost" type="button">Batal</button>
+        <button id="picker-select-btn" class="btn btn-primary" type="button">Pilih Folder Ini</button>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>
