@@ -63,6 +63,17 @@
 
         <div class="filter-row">
           <input id="search-input" class="search-input" type="search" placeholder="Cari file atau folder di direktori ini…" />
+          <label class="sort-control">
+            <span>Urutkan</span>
+            <select id="sort-select" aria-label="Urutkan file dan folder">
+              <option value="name-asc">Nama (A–Z)</option>
+              <option value="name-desc">Nama (Z–A)</option>
+              <option value="modified-desc">Terbaru</option>
+              <option value="modified-asc">Terlama</option>
+              <option value="size-desc">Terbesar</option>
+              <option value="size-asc">Terkecil</option>
+            </select>
+          </label>
           <label class="select-all-label">
             <input id="select-all-checkbox" type="checkbox" />
             <span>Pilih Semua</span>

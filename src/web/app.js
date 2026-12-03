@@ -19,6 +19,7 @@
     breadcrumbs: document.getElementById("breadcrumbs"),
     fileList: document.getElementById("file-list"),
     searchInput: document.getElementById("search-input"),
+    sortSelect: document.getElementById("sort-select"),
     selectAll: document.getElementById("select-all-checkbox"),
     zipBtn: document.getElementById("zip-btn"),
     selectedCount: document.getElementById("selected-count"),
@@ -213,12 +214,46 @@
     const filtered = state.entries.filter((item) =>
       item.name.toLowerCase().includes(query)
     );
+    const sortMode = els.sortSelect.value;
+    const compareNames = (a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+
+    filtered.sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+
+      switch (sortMode) {
+        case "name-desc":
+          return compareNames(b, a);
+        case "modified-desc":
+        case "modified-asc": {
+          const aTime = a.modified ? Date.parse(a.modified) : NaN;
+          const bTime = b.modified ? Date.parse(b.modified) : NaN;
+          if (Number.isNaN(aTime) || Number.isNaN(bTime)) {
+            if (Number.isNaN(aTime) !== Number.isNaN(bTime)) {
+              return Number.isNaN(aTime) ? 1 : -1;
+            }
+            return compareNames(a, b);
+          }
+          const difference = sortMode === "modified-desc" ? bTime - aTime : aTime - bTime;
+          return difference || compareNames(a, b);
+        }
+        case "size-desc":
+          return b.size - a.size || compareNames(a, b);
+        case "size-asc":
+          return a.size - b.size || compareNames(a, b);
+        case "name-asc":
+        default:
+          return compareNames(a, b);
+      }
+    });
 
     els.fileList.innerHTML = "";
     if (filtered.length === 0) {
       const empty = document.createElement("p");
       empty.className = "muted";
-      empty.textContent = "Folder ini kosong.";
+      empty.textContent = query
+        ? "Tidak ada file atau folder yang cocok."
+        : "Folder ini kosong.";
       els.fileList.appendChild(empty);
       return;
     }
@@ -395,6 +430,7 @@
   }
 
   els.searchInput.addEventListener("input", renderFileList);
+  els.sortSelect.addEventListener("change", renderFileList);
 
   els.selectAll.addEventListener("change", () => {
     if (els.selectAll.checked) {
