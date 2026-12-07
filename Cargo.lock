@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "kirimyak"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "kirimyak-core",
  "serde",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "kirimyak-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "axum-server",

@@ -136,6 +136,9 @@
       els.mdnsDisplay.textContent = session.mdns_url || "Nonaktif";
       els.tlsFpDisplay.textContent = session.tls_fingerprint_sha256 || "HTTP (Tanpa TLS)";
       els.bleStatusText.textContent = `${session.ble.adapter_info} • Beacon: ${session.ble.advertising_payload_hex}`;
+      if (window.innerWidth < 1080) {
+        document.getElementById("qr-section-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     } else if (!running) {
       els.qrContainer.innerHTML = '<p class="muted">Sesi berakhir. Sertifikat sementara dan token telah dihapus.</p>';
     }
@@ -208,9 +211,16 @@
     }
   });
 
-  window.addEventListener("focus", refreshStoragePermissionBanner);
+  function handleResumeRefresh() {
+    refreshStoragePermissionBanner();
+    if (!els.pickerModal.classList.contains("hidden")) {
+      loadFolderPicker(appState.pickerPath || null);
+    }
+  }
+
+  window.addEventListener("focus", handleResumeRefresh);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshStoragePermissionBanner();
+    if (!document.hidden) handleResumeRefresh();
   });
 
   els.pickerCloseBtn.addEventListener("click", () => {

@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>KirimYak — Host Control</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -90,13 +90,16 @@
       </section>
 
       <!-- Middle Column: QR Code & Connection Info -->
-      <section class="card stack qr-section">
-        <h2>Pindai QR Code dari Perangkat Lawan</h2>
+      <section id="qr-section-card" class="card stack qr-section">
+        <div class="panel-head">
+          <h2>Pindai QR Code</h2>
+          <span class="muted small">Kamera HP / Browser</span>
+        </div>
         <div id="qr-container" class="qr-box">
           <p class="muted">Tekan <strong>Mulai Berbagi</strong> untuk membuat QR Code sesi &amp; sertifikat TLS sementara.</p>
         </div>
 
-        <div id="session-details" class="session-details hidden">
+        <div id="session-details" class="session-details hidden stack">
           <div class="detail-item">
             <span class="muted small">URL Sesi (Token)</span>
             <div class="input-row">
@@ -112,14 +115,14 @@
             </div>
             <div class="stat-box">
               <span class="muted small">mDNS Lokal</span>
-              <strong id="mdns-display" class="mono small">-</strong>
+              <strong id="mdns-display" class="mono small wrap-anywhere">-</strong>
             </div>
           </div>
 
-          <div class="detail-item">
-            <span class="muted small">TLS Fingerprint (SHA-256)</span>
+          <details class="tls-details">
+            <summary class="muted small">Detail Keamanan TLS (SHA-256)</summary>
             <code id="tls-fp-display" class="fp-code">-</code>
-          </div>
+          </details>
         </div>
       </section>
 

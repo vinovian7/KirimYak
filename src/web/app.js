@@ -260,15 +260,17 @@
 
     for (const item of filtered) {
       const row = document.createElement("div");
-      row.className = "file-row";
+      const isSelected = state.selected.has(item.path);
+      row.className = isSelected ? "file-row is-selected" : "file-row";
 
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.className = "file-check";
-      cb.checked = state.selected.has(item.path);
+      cb.checked = isSelected;
       cb.onchange = () => {
         if (cb.checked) state.selected.add(item.path);
         else state.selected.delete(item.path);
+        row.classList.toggle("is-selected", cb.checked);
         updateSelectionUI();
       };
 
@@ -373,6 +375,7 @@
       form.append("file", f, f.name);
     }
 
+    els.dropzone.classList.add("is-uploading");
     els.progressWrap.classList.remove("hidden");
     els.progressFill.style.width = "0%";
     els.progressText.textContent = "0%";
@@ -391,6 +394,7 @@
     };
 
     xhr.onload = async () => {
+      els.dropzone.classList.remove("is-uploading");
       els.progressWrap.classList.add("hidden");
       if (xhr.status >= 200 && xhr.status < 300) {
         const data = JSON.parse(xhr.responseText);
@@ -404,6 +408,7 @@
     };
 
     xhr.onerror = () => {
+      els.dropzone.classList.remove("is-uploading");
       els.progressWrap.classList.add("hidden");
       showToast("Koneksi terputus saat mengunggah.");
     };
