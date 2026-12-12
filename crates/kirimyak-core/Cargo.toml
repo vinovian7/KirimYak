@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core Rust engine for KirimYak: Axum HTTP/HTTPS streaming server, ephemeral TLS, path traversal guard, SHA-256 verification, auto-ZIP, mDNS, BLE discovery, and OBEX fallback."
+description = "Core Rust engine for KirimYak: high-throughput Axum HTTP/HTTPS streaming server, P2P client, cable/ADB bridge, speed test, ephemeral TLS, path traversal guard, SHA-256 verification, auto-ZIP, mDNS, and BLE discovery."
 
 [dependencies]
 axum = { version = "0.7", features = ["multipart"] }
@@ -13,6 +13,7 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+flume = "0.11"
 hex = "0.4"
 local-ip-address = "0.6"
 mdns-sd = "0.11"
@@ -21,11 +22,13 @@ percent-encoding = "2"
 qrcode = "0.14"
 rand = "0.8"
 rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rust-embed = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socket2 = "0.5"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -37,6 +40,3 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 btleplug = "0.11"
-
-[dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }

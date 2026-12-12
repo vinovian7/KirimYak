@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
 #[cfg(not(target_os = "android"))]
 use btleplug::platform::Manager;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent as MdnsServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,48 +20,129 @@ pub struct NetworkInterfaceInfo {
     pub name: String,
     pub ip: IpAddr,
     pub is_preferred_lan: bool,
+    pub transport: String,
 }
 
-/// Detects active local IPv4 addresses, prioritizing Wi-Fi/Hotspot private LAN subnets.
+/// Nearby KirimYak peer discovered automatically on the LAN / Cable / Hotspot via mDNS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPeer {
+    pub instance_name: String,
+    pub device_name: String,
+    pub ip: IpAddr,
+    pub port: u16,
+    pub tls: bool,
+    pub pin_required: bool,
+    pub url: String,
+}
+
+/// Connected Android USB device detected via ADB for high-speed wired cable transfer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdbDeviceInfo {
+    pub serial: String,
+    pub model: String,
+    pub state: String,
+}
+
+/// Result of setting up a USB cable ADB bridge (`reverse` or `forward`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CableBridgeInfo {
+    pub adb_available: bool,
+    pub mode: String,
+    pub serial: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub url: String,
+    pub message: String,
+}
+
+fn classify_interface(name: &str, v4: Ipv4Addr) -> (String, bool, u8) {
+    let lower = name.to_lowercase();
+    let is_virtual = lower.contains("vethernet")
+        || lower.contains("virtual")
+        || lower.contains("vmware")
+        || lower.contains("vbox")
+        || lower.contains("docker")
+        || lower.contains("wsl")
+        || lower.contains("tailscale")
+        || lower.contains("hyper-v")
+        || lower.contains("loopback");
+
+    if is_virtual {
+        return ("virtual".to_string(), false, 1);
+    }
+
+    let is_cable = lower.contains("ethernet")
+        || lower.starts_with("eth")
+        || lower.starts_with("enp")
+        || lower.starts_with("enx")
+        || lower.contains("usb")
+        || lower.contains("rndis")
+        || lower.contains("ncm")
+        || lower.contains("tether")
+        || lower.contains("lan");
+
+    if is_cable && v4.is_private() {
+        return ("cable".to_string(), true, 4);
+    }
+
+    let is_wifi = lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wlan")
+        || lower.contains("wireless")
+        || lower.starts_with("wlp")
+        || lower.contains("ap")
+        || lower == "en0";
+
+    if is_wifi && v4.is_private() {
+        return ("wifi".to_string(), true, 3);
+    }
+
+    if v4.is_private() {
+        return ("lan".to_string(), true, 2);
+    }
+
+    ("other".to_string(), false, 1)
+}
+
+/// Detects active local IPv4 addresses, prioritizing Wired/USB Cable and Wi-Fi/Hotspot LAN subnets.
 pub fn detect_local_ips() -> Vec<NetworkInterfaceInfo> {
     let Ok(ifas) = local_ip_address::list_afinet_netifas() else {
         return vec![NetworkInterfaceInfo {
             name: "loopback".to_string(),
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             is_preferred_lan: false,
+            transport: "loopback".to_string(),
         }];
     };
 
-    let mut list: Vec<NetworkInterfaceInfo> = ifas
+    let mut ranked: Vec<(u8, NetworkInterfaceInfo)> = ifas
         .into_iter()
         .filter_map(|(name, ip)| match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => {
-                let is_private = v4.is_private();
-                let lower = name.to_lowercase();
-                let virtual_penalty = lower.contains("vethernet")
-                    || lower.contains("virtual")
-                    || lower.contains("vmware")
-                    || lower.contains("vbox")
-                    || lower.contains("docker")
-                    || lower.contains("wsl")
-                    || lower.contains("tailscale");
-                Some(NetworkInterfaceInfo {
-                    name,
-                    ip: IpAddr::V4(v4),
-                    is_preferred_lan: is_private && !virtual_penalty,
-                })
+                let (transport, is_preferred_lan, priority) = classify_interface(&name, v4);
+                Some((
+                    priority,
+                    NetworkInterfaceInfo {
+                        name,
+                        ip: IpAddr::V4(v4),
+                        is_preferred_lan,
+                        transport,
+                    },
+                ))
             }
             _ => None,
         })
         .collect();
 
-    list.sort_by(|a, b| b.is_preferred_lan.cmp(&a.is_preferred_lan));
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut list: Vec<NetworkInterfaceInfo> = ranked.into_iter().map(|(_, info)| info).collect();
 
     if list.is_empty() {
         list.push(NetworkInterfaceInfo {
             name: "loopback".to_string(),
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             is_preferred_lan: false,
+            transport: "loopback".to_string(),
         });
     }
 
@@ -78,6 +159,7 @@ impl MdnsHandle {
     /// Registers KirimYak via mDNS on the local network.
     pub fn register(
         instance_name: &str,
+        device_name: &str,
         ip: IpAddr,
         port: u16,
         tls: bool,
@@ -88,6 +170,7 @@ impl MdnsHandle {
 
         let properties = [
             ("app", "KirimYak"),
+            ("device", device_name),
             ("tls", if tls { "1" } else { "0" }),
             ("pin", if pin_required { "1" } else { "0" }),
             ("proto", "http-file-manager"),
@@ -116,6 +199,274 @@ impl MdnsHandle {
         let _ = self.daemon.unregister(&self.fullname);
         let _ = self.daemon.shutdown();
     }
+}
+
+/// Discovers nearby KirimYak Host instances on the local Wi-Fi/Hotspot/Cable network via mDNS.
+pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPeer>, KirimYakError> {
+    let wait_ms = timeout_ms.clamp(400, 6000);
+    tokio::task::spawn_blocking(move || -> Result<Vec<DiscoveredPeer>, KirimYakError> {
+        let daemon = ServiceDaemon::new().map_err(|e| KirimYakError::Discovery(e.to_string()))?;
+        let receiver = daemon
+            .browse(KIRIMYAK_MDNS_SERVICE_TYPE)
+            .map_err(|e| KirimYakError::Discovery(e.to_string()))?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut peers: Vec<DiscoveredPeer> = Vec::new();
+
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(250))) {
+                Ok(MdnsServiceEvent::ServiceResolved(info)) => {
+                    let ip = info
+                        .get_addresses_v4()
+                        .into_iter()
+                        .next()
+                        .map(|ip| IpAddr::V4(*ip))
+                        .or_else(|| info.get_addresses().iter().next().copied());
+                    let Some(ip) = ip else {
+                        continue;
+                    };
+                    let port = info.get_port();
+                    let tls = info
+                        .get_property_val_str("tls")
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                    let pin_required = info
+                        .get_property_val_str("pin")
+                        .map(|v| v == "1")
+                        .unwrap_or(true);
+                    let device_name = info
+                        .get_property_val_str("device")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| info.get_hostname().trim_end_matches('.').to_string());
+                    let scheme = if tls { "https" } else { "http" };
+                    let url = format!("{scheme}://{ip}:{port}/");
+                    let instance_name = info
+                        .get_fullname()
+                        .split('.')
+                        .next()
+                        .unwrap_or("KirimYak")
+                        .to_string();
+
+                    if !peers.iter().any(|p| p.ip == ip && p.port == port) {
+                        peers.push(DiscoveredPeer {
+                            instance_name,
+                            device_name,
+                            ip,
+                            port,
+                            tls,
+                            pin_required,
+                            url,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let _ = daemon.stop_browse(KIRIMYAK_MDNS_SERVICE_TYPE);
+        let _ = daemon.shutdown();
+        Ok(peers)
+    })
+    .await
+    .map_err(|e| KirimYakError::Discovery(e.to_string()))?
+}
+
+/// Resolves the `adb` binary path on Desktop platforms.
+#[cfg(not(target_os = "android"))]
+fn find_adb_binary() -> Option<std::path::PathBuf> {
+    if let Ok(output) = std::process::Command::new("adb").arg("version").output() {
+        if output.status.success() {
+            return Some(std::path::PathBuf::from("adb"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let candidate = std::path::PathBuf::from(local_app)
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools")
+            .join("adb.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = std::path::PathBuf::from(home)
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools")
+            .join("adb");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Lists connected Android devices over USB cable via ADB (Desktop only).
+#[cfg(not(target_os = "android"))]
+pub async fn detect_adb_devices() -> Result<(bool, Vec<AdbDeviceInfo>), KirimYakError> {
+    tokio::task::spawn_blocking(|| -> Result<(bool, Vec<AdbDeviceInfo>), KirimYakError> {
+        let Some(adb) = find_adb_binary() else {
+            return Ok((false, Vec::new()));
+        };
+        let out = std::process::Command::new(&adb)
+            .args(["devices", "-l"])
+            .output()
+            .map_err(|e| KirimYakError::Discovery(format!("ADB execution failed: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut devices = Vec::new();
+        for line in text.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(serial) = parts.next() else { continue };
+            let Some(state) = parts.next() else { continue };
+            let model = parts
+                .find_map(|tok| tok.strip_prefix("model:"))
+                .unwrap_or("Android USB")
+                .replace('_', " ");
+            devices.push(AdbDeviceInfo {
+                serial: serial.to_string(),
+                model,
+                state: state.to_string(),
+            });
+        }
+        Ok((true, devices))
+    })
+    .await
+    .map_err(|e| KirimYakError::Discovery(e.to_string()))?
+}
+
+#[cfg(target_os = "android")]
+pub async fn detect_adb_devices() -> Result<(bool, Vec<AdbDeviceInfo>), KirimYakError> {
+    Ok((false, Vec::new()))
+}
+
+/// Configures a high-speed USB cable tunnel (`adb reverse` or `adb forward`) between Desktop and Android.
+#[cfg(not(target_os = "android"))]
+pub async fn setup_adb_cable_bridge(
+    serial: Option<String>,
+    mode: String,
+    local_port: u16,
+    remote_port: u16,
+    tls: bool,
+    token: Option<String>,
+) -> Result<CableBridgeInfo, KirimYakError> {
+    tokio::task::spawn_blocking(move || -> Result<CableBridgeInfo, KirimYakError> {
+        let Some(adb) = find_adb_binary() else {
+            return Ok(CableBridgeInfo {
+                adb_available: false,
+                mode,
+                serial: String::new(),
+                local_port,
+                remote_port,
+                url: String::new(),
+                message: "ADB tidak ditemukan. Gunakan USB Tethering / LAN kabel, atau pasang Android platform-tools.".to_string(),
+            });
+        };
+
+        let target_serial = match serial.filter(|s| !s.trim().is_empty()) {
+            Some(s) => s,
+            None => {
+                let out = std::process::Command::new(&adb)
+                    .arg("devices")
+                    .output()
+                    .map_err(|e| KirimYakError::Discovery(e.to_string()))?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines()
+                    .skip(1)
+                    .filter_map(|l| {
+                        let mut p = l.split_whitespace();
+                        let s = p.next()?;
+                        let st = p.next()?;
+                        if st == "device" {
+                            Some(s.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .next()
+                    .ok_or_else(|| {
+                        KirimYakError::Discovery(
+                            "Tidak ada perangkat Android USB aktif (aktifkan USB Debugging).".into(),
+                        )
+                    })?
+            }
+        };
+
+        let scheme = if tls { "https" } else { "http" };
+        let arg_mode = if mode == "forward" { "forward" } else { "reverse" };
+        let spec_a = format!("tcp:{local_port}");
+        let spec_b = format!("tcp:{remote_port}");
+
+        let output = std::process::Command::new(&adb)
+            .args(["-s", &target_serial, arg_mode, &spec_a, &spec_b])
+            .output()
+            .map_err(|e| KirimYakError::Discovery(format!("Gagal menjalankan ADB {arg_mode}: {e}")))?;
+
+        if !output.status.success() {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(KirimYakError::Discovery(format!(
+                "ADB {arg_mode} gagal: {err_msg}"
+            )));
+        }
+
+        let url = match (arg_mode, token) {
+            ("reverse", Some(tok)) if !tok.is_empty() => {
+                format!("{scheme}://127.0.0.1:{remote_port}/?token={tok}")
+            }
+            ("reverse", _) => format!("{scheme}://127.0.0.1:{remote_port}/"),
+            _ => format!("{scheme}://127.0.0.1:{local_port}/"),
+        };
+
+        let message = if arg_mode == "reverse" {
+            format!("Tunnel kabel USB aktif! Buka {url} di browser HP Android.")
+        } else {
+            format!("Tunnel kabel USB aktif! Hubungkan ke Peer Android di {url}.")
+        };
+
+        Ok(CableBridgeInfo {
+            adb_available: true,
+            mode: arg_mode.to_string(),
+            serial: target_serial,
+            local_port,
+            remote_port,
+            url,
+            message,
+        })
+    })
+    .await
+    .map_err(|e| KirimYakError::Discovery(e.to_string()))?
+}
+
+#[cfg(target_os = "android")]
+pub async fn setup_adb_cable_bridge(
+    _serial: Option<String>,
+    mode: String,
+    local_port: u16,
+    remote_port: u16,
+    _tls: bool,
+    _token: Option<String>,
+) -> Result<CableBridgeInfo, KirimYakError> {
+    Ok(CableBridgeInfo {
+        adb_available: false,
+        mode,
+        serial: String::new(),
+        local_port,
+        remote_port,
+        url: String::new(),
+        message: "Kontrol ADB dijalankan dari sisi Desktop; untuk kabel langsung di HP gunakan USB Tethering.".to_string(),
+    })
 }
 
 /// Compact BLE Advertisement payload advertised by KirimYak for zero-QR discovery.

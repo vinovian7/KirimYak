@@ -1,8 +1,10 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use kirimyak_core::{
-    detect_local_ips, probe_ble_status, scan_ble_devices, DiscoveredBleDevice, KirimYakServer,
-    NetworkInterfaceInfo, ServerConfig, ServerHandle, SessionInfo,
+    detect_adb_devices, detect_local_ips, discover_kirimyak_peers, probe_ble_status,
+    scan_ble_devices, setup_adb_cable_bridge, AdbDeviceInfo, CableBridgeInfo, DirectoryListing,
+    DiscoveredBleDevice, DiscoveredPeer, KirimYakServer, NetworkInterfaceInfo, PeerConnection,
+    PeerSessionInfo, PeerTransferResult, ServerConfig, ServerHandle, SessionInfo, SpeedTestResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -10,6 +12,7 @@ use tokio::sync::Mutex;
 
 struct HostState {
     active_server: Mutex<Option<ServerHandle>>,
+    active_peer: Mutex<Option<PeerConnection>>,
 }
 
 #[derive(Serialize)]
@@ -18,6 +21,8 @@ struct HostDefaults {
     interfaces: Vec<NetworkInterfaceInfo>,
     ble_info: String,
     is_android: bool,
+    adb_available: bool,
+    adb_devices: Vec<AdbDeviceInfo>,
 }
 
 #[derive(Serialize)]
@@ -30,6 +35,8 @@ struct QuickDirectory {
 struct DirectoryOption {
     name: String,
     path: String,
+    is_dir: bool,
+    size: u64,
 }
 
 #[derive(Serialize)]
@@ -37,6 +44,7 @@ struct HostDirectoryListing {
     current_path: String,
     parent_path: Option<String>,
     subdirs: Vec<DirectoryOption>,
+    files: Vec<DirectoryOption>,
     file_count: usize,
     quick_paths: Vec<QuickDirectory>,
 }
@@ -138,13 +146,23 @@ async fn get_host_defaults(app: AppHandle) -> Result<HostDefaults, String> {
         .map(|i| i.ip)
         .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
     let ble = probe_ble_status(primary_ip, 8443, true, true, "0000").await;
+    let (adb_available, adb_devices) = detect_adb_devices().await.unwrap_or((false, Vec::new()));
 
     Ok(HostDefaults {
         default_dir,
         interfaces,
         ble_info: format!("{} ({})", ble.adapter_info, ble.mode),
         is_android: cfg!(target_os = "android"),
+        adb_available,
+        adb_devices,
     })
+}
+
+#[tauri::command]
+async fn refresh_network_and_cable() -> Result<(Vec<NetworkInterfaceInfo>, bool, Vec<AdbDeviceInfo>), String> {
+    let interfaces = detect_local_ips();
+    let (adb_available, adb_devices) = detect_adb_devices().await.unwrap_or((false, Vec::new()));
+    Ok((interfaces, adb_available, adb_devices))
 }
 
 #[tauri::command]
@@ -162,7 +180,7 @@ async fn list_host_directories(
     }
 
     let mut subdirs = Vec::new();
-    let mut file_count = 0usize;
+    let mut files = Vec::new();
 
     let mut entries = tokio::fs::read_dir(&target)
         .await
@@ -173,26 +191,34 @@ async fn list_host_directories(
             continue;
         };
         let entry_path = entry.path();
+        let meta = tokio::fs::metadata(&entry_path).await.ok();
         let is_dir = if ft.is_symlink() {
-            tokio::fs::metadata(&entry_path)
-                .await
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
+            meta.as_ref().map(|m| m.is_dir()).unwrap_or(false)
         } else {
             ft.is_dir()
         };
 
+        let item = DirectoryOption {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: entry_path.display().to_string(),
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                meta.as_ref().map(|m| m.len()).unwrap_or(0)
+            },
+        };
+
         if is_dir {
-            subdirs.push(DirectoryOption {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry_path.display().to_string(),
-            });
+            subdirs.push(item);
         } else {
-            file_count += 1;
+            files.push(item);
         }
     }
 
     subdirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let file_count = files.len();
 
     let parent_path = target
         .parent()
@@ -203,6 +229,7 @@ async fn list_host_directories(
         current_path: target.display().to_string(),
         parent_path,
         subdirs,
+        files,
         file_count,
         quick_paths: build_quick_paths(&app),
     })
@@ -240,7 +267,6 @@ async fn start_sharing(
     let handle = KirimYakServer::start(cfg).await.map_err(|e| e.to_string())?;
     let info = handle.info.clone();
 
-    // Forward live core server events to the Tauri WebView.
     let mut rx = handle.subscribe_events();
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -279,6 +305,144 @@ async fn scan_ble_peers(duration_ms: Option<u64>) -> Result<Vec<DiscoveredBleDev
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn discover_peers(timeout_ms: Option<u64>) -> Result<Vec<DiscoveredPeer>, String> {
+    discover_kirimyak_peers(timeout_ms.unwrap_or(2200))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn enable_usb_cable_bridge(
+    serial: Option<String>,
+    mode: String,
+    local_port: u16,
+    remote_port: u16,
+    tls: bool,
+    token: Option<String>,
+) -> Result<CableBridgeInfo, String> {
+    setup_adb_cable_bridge(serial, mode, local_port, remote_port, tls, token)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn connect_peer(
+    state: State<'_, HostState>,
+    url: String,
+    pin: Option<String>,
+) -> Result<PeerSessionInfo, String> {
+    let conn = PeerConnection::connect(&url, pin.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let info = conn.info.clone();
+    let mut guard = state.active_peer.lock().await;
+    *guard = Some(conn);
+    Ok(info)
+}
+
+#[tauri::command]
+async fn disconnect_peer(state: State<'_, HostState>) -> Result<(), String> {
+    let mut guard = state.active_peer.lock().await;
+    *guard = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn peer_list_files(
+    state: State<'_, HostState>,
+    path: Option<String>,
+) -> Result<DirectoryListing, String> {
+    let conn = {
+        let guard = state.active_peer.lock().await;
+        guard
+            .clone()
+            .ok_or_else(|| "Belum terhubung ke Peer.".to_string())?
+    };
+    conn.list_files(path.as_deref().unwrap_or(""))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn peer_download_file(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    remote_path: String,
+    local_dest_dir: Option<String>,
+) -> Result<PeerTransferResult, String> {
+    let conn = {
+        let guard = state.active_peer.lock().await;
+        guard
+            .clone()
+            .ok_or_else(|| "Belum terhubung ke Peer.".to_string())?
+    };
+    let dest = local_dest_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_default_share_dir(&app));
+
+    conn.download_file(&remote_path, &dest, false)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn peer_upload_file(
+    state: State<'_, HostState>,
+    local_file_path: String,
+    remote_dir: Option<String>,
+) -> Result<PeerTransferResult, String> {
+    let conn = {
+        let guard = state.active_peer.lock().await;
+        guard
+            .clone()
+            .ok_or_else(|| "Belum terhubung ke Peer.".to_string())?
+    };
+    conn.upload_file(&PathBuf::from(local_file_path), remote_dir.as_deref().unwrap_or(""))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_speedtest_benchmark(
+    state: State<'_, HostState>,
+    target_url: Option<String>,
+    pin: Option<String>,
+    payload_mb: Option<u64>,
+) -> Result<SpeedTestResult, String> {
+    let mb = payload_mb.unwrap_or(32);
+
+    if let Some(url) = target_url.filter(|s| !s.trim().is_empty()) {
+        let conn = PeerConnection::connect(&url, pin.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        return conn.run_speedtest(mb).await.map_err(|e| e.to_string());
+    }
+
+    let peer_conn = {
+        let guard = state.active_peer.lock().await;
+        guard.clone()
+    };
+    if let Some(conn) = peer_conn {
+        return conn.run_speedtest(mb).await.map_err(|e| e.to_string());
+    }
+
+    // Fallback: benchmark against our own active Host session (if running) as loopback baseline.
+    let self_session = {
+        let guard = state.active_server.lock().await;
+        guard.as_ref().map(|h| (h.info.url.clone(), h.info.pin.clone()))
+    };
+    if let Some((url, host_pin)) = self_session {
+        let conn = PeerConnection::connect(&url, host_pin.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        return conn.run_speedtest(mb).await.map_err(|e| e.to_string());
+    }
+
+    Err("Masukkan URL Peer atau hubungkan Peer / jalankan Host terlebih dahulu untuk menguji kecepatan.".to_string())
+}
+
 /// Entry point shared across Desktop (Windows/Linux/macOS) and Mobile (Android/iOS).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -287,14 +451,24 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(HostState {
             active_server: Mutex::new(None),
+            active_peer: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_host_defaults,
+            refresh_network_and_cable,
             list_host_directories,
             start_sharing,
             stop_sharing,
             set_shared_clipboard,
-            scan_ble_peers
+            scan_ble_peers,
+            discover_peers,
+            enable_usb_cable_bridge,
+            connect_peer,
+            disconnect_peer,
+            peer_list_files,
+            peer_download_file,
+            peer_upload_file,
+            run_speedtest_benchmark
         ])
         .run(tauri::generate_context!());
 

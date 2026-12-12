@@ -3,14 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>KirimYak — Web File Manager</title>
+  <title>KirimYak — Quick Share Web</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="logo-badge">KY</div>
+        <div class="logo-badge" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+            <path d="M7 12h13l-4-4m9 12H12l4 4" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
         <div>
           <h1>KirimYak</h1>
           <p id="session-subtitle" class="muted">Zero-Friction Local File Manager</p>
@@ -18,7 +22,8 @@
       </div>
       <div class="topbar-actions">
         <span id="tls-pill" class="pill pill-neutral">Checking…</span>
-        <button id="logout-btn" class="btn btn-ghost hidden" type="button">Keluar</button>
+        <button id="theme-btn" class="btn btn-ghost btn-sm" type="button">Gelap</button>
+        <button id="logout-btn" class="btn btn-ghost btn-sm hidden" type="button">Keluar</button>
       </div>
     </header>
 
@@ -37,67 +42,129 @@
     </main>
 
     <!-- Authenticated Workspace -->
-    <main id="workspace-view" class="workspace hidden">
-      <section class="card">
-        <div class="toolbar">
-          <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
-          <div class="toolbar-actions">
-            <button id="refresh-btn" class="btn btn-ghost" type="button">Segarkan</button>
-            <button id="mkdir-btn" class="btn btn-ghost" type="button">+ Folder</button>
-            <button id="zip-btn" class="btn btn-secondary hidden" type="button">Unduh ZIP (<span id="selected-count">0</span>)</button>
-            <label class="btn btn-primary upload-label">
-              Unggah File
-              <input id="file-input" type="file" multiple hidden />
+    <main id="workspace-view" class="workspace-wrap hidden">
+      <nav class="web-nav" aria-label="Menu Web Client">
+        <button class="web-nav-btn is-active" data-webtab="files" type="button">File &amp; Folder</button>
+        <button class="web-nav-btn" data-webtab="clipboard" type="button">Clipboard</button>
+        <button class="web-nav-btn" data-webtab="speedtest" type="button">Uji Kecepatan</button>
+      </nav>
+
+      <!-- TAB 1: FILE MANAGER -->
+      <section id="webtab-files" class="web-panel is-active">
+        <div class="card">
+          <div class="toolbar">
+            <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+            <div class="toolbar-actions">
+              <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Segarkan</button>
+              <button id="mkdir-btn" class="btn btn-ghost btn-sm" type="button">+ Folder</button>
+              <button id="zip-btn" class="btn btn-secondary btn-sm hidden" type="button">Unduh ZIP (<span id="selected-count">0</span>)</button>
+              <label class="btn btn-ghost btn-sm upload-folder-label">
+                Unggah Folder
+                <input id="folder-input" type="file" webkitdirectory directory multiple hidden />
+              </label>
+              <label class="btn btn-primary btn-sm upload-label">
+                Unggah File
+                <input id="file-input" type="file" multiple hidden />
+              </label>
+            </div>
+          </div>
+
+          <div id="dropzone" class="dropzone">
+            <span class="dropzone-hint">Tarik &amp; lepas file ke sini untuk mengunggah langsung ke perangkat Host</span>
+            <div id="upload-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-bar"><div id="upload-progress-fill" class="progress-fill"></div></div>
+              <span id="upload-progress-text" class="muted small">0%</span>
+            </div>
+          </div>
+
+          <div class="filter-row">
+            <input id="search-input" class="search-input" type="search" placeholder="Cari file atau folder di direktori ini…" />
+            <label class="sort-control">
+              <span>Urutkan</span>
+              <select id="sort-select" aria-label="Urutkan file dan folder">
+                <option value="name-asc">Nama (A–Z)</option>
+                <option value="name-desc">Nama (Z–A)</option>
+                <option value="modified-desc">Terbaru</option>
+                <option value="modified-asc">Terlama</option>
+                <option value="size-desc">Terbesar</option>
+                <option value="size-asc">Terkecil</option>
+              </select>
+            </label>
+            <label class="select-all-label">
+              <input id="select-all-checkbox" type="checkbox" />
+              <span>Pilih Semua</span>
             </label>
           </div>
-        </div>
 
-        <!-- Drag & Drop Zone -->
-        <div id="dropzone" class="dropzone">
-          <span class="dropzone-hint">Tarik &amp; lepas foto, video, atau dokumen ke sini untuk mengunggah ke Host</span>
-          <div id="upload-progress-wrap" class="progress-wrap hidden">
-            <div class="progress-bar"><div id="upload-progress-fill" class="progress-fill"></div></div>
-            <span id="upload-progress-text" class="muted">0%</span>
-          </div>
+          <div id="file-list" class="file-list"></div>
         </div>
-
-        <div class="filter-row">
-          <input id="search-input" class="search-input" type="search" placeholder="Cari file atau folder di direktori ini…" />
-          <label class="sort-control">
-            <span>Urutkan</span>
-            <select id="sort-select" aria-label="Urutkan file dan folder">
-              <option value="name-asc">Nama (A–Z)</option>
-              <option value="name-desc">Nama (Z–A)</option>
-              <option value="modified-desc">Terbaru</option>
-              <option value="modified-asc">Terlama</option>
-              <option value="size-desc">Terbesar</option>
-              <option value="size-asc">Terkecil</option>
-            </select>
-          </label>
-          <label class="select-all-label">
-            <input id="select-all-checkbox" type="checkbox" />
-            <span>Pilih Semua</span>
-          </label>
-        </div>
-
-        <div id="file-list" class="file-list"></div>
       </section>
 
-      <!-- Shared Clipboard Two-Way -->
-      <section class="card clipboard-card">
-        <div class="card-header">
-          <div>
-            <h3>Shared Clipboard</h3>
-            <p class="muted">Teks atau tautan tersinkron real-time dengan perangkat Host.</p>
+      <!-- TAB 2: SHARED CLIPBOARD -->
+      <section id="webtab-clipboard" class="web-panel">
+        <div class="card stack">
+          <div class="card-header">
+            <div>
+              <h3>Shared Clipboard</h3>
+              <p class="muted small">Teks atau tautan tersinkron real-time dengan perangkat Host.</p>
+            </div>
+            <span id="clipboard-sync-badge" class="pill pill-ok">Live</span>
           </div>
-          <span id="clipboard-sync-badge" class="pill pill-ok">Live</span>
+          <textarea id="clipboard-text" rows="5" placeholder="Tempel teks atau link di sini untuk dikirim ke Host…"></textarea>
+          <div class="clipboard-actions">
+            <button id="clipboard-copy-btn" class="btn btn-ghost" type="button">Salin ke Perangkat Ini</button>
+            <button id="clipboard-send-btn" class="btn btn-primary" type="button">Kirim ke Host</button>
+          </div>
+          <p id="clipboard-meta" class="muted small"></p>
         </div>
-        <textarea id="clipboard-text" rows="4" placeholder="Tempel teks atau link di sini untuk dikirim ke Host…"></textarea>
-        <div class="clipboard-actions">
-          <button id="clipboard-copy-btn" class="btn btn-ghost" type="button">Salin ke Perangkat Ini</button>
-          <button id="clipboard-send-btn" class="btn btn-primary" type="button">Kirim ke Host</button>
+      </section>
+
+      <!-- TAB 3: WEB SPEED TEST -->
+      <section id="webtab-speedtest" class="web-panel">
+        <div class="card stack">
+          <div class="card-header">
+            <div>
+              <h3>Uji Kecepatan Koneksi ke Host</h3>
+              <p class="muted small">Mengukur kecepatan transfer aktual (Wi-Fi / Hotspot / Kabel) antara perangkat ini dan Host.</p>
+            </div>
+          </div>
+
+          <div class="speed-form-row">
+            <label class="field">
+              <span>Ukuran Uji Data</span>
+              <select id="web-speed-size">
+                <option value="16">16 MB (Cepat)</option>
+                <option value="32" selected>32 MB (Standar)</option>
+                <option value="64">64 MB (Akurat)</option>
+                <option value="128">128 MB (Maksimal)</option>
+              </select>
+            </label>
+            <button id="web-run-speed-btn" class="btn btn-primary" type="button">Mulai Uji Kecepatan</button>
+          </div>
+
+          <div id="web-speed-progress" class="progress-wrap hidden">
+            <div class="progress-bar"><div id="web-speed-fill" class="progress-fill"></div></div>
+            <span id="web-speed-status" class="muted small">Mengukur…</span>
+          </div>
+
+          <div class="speed-metrics">
+            <div class="metric-card">
+              <span class="muted small">Ping &amp; Jitter</span>
+              <strong id="web-metric-ping" class="metric-value">- ms</strong>
+              <span id="web-metric-jitter" class="muted small">Jitter: -</span>
+            </div>
+            <div class="metric-card accent-dl">
+              <span class="muted small">Kecepatan Unduh</span>
+              <strong id="web-metric-dl-mbs" class="metric-value">- MB/s</strong>
+              <span id="web-metric-dl-mbps" class="muted small">- Mbps</span>
+            </div>
+            <div class="metric-card accent-ul">
+              <span class="muted small">Kecepatan Unggah</span>
+              <strong id="web-metric-ul-mbs" class="metric-value">- MB/s</strong>
+              <span id="web-metric-ul-mbps" class="muted small">- Mbps</span>
+            </div>
+          </div>
         </div>
-        <p id="clipboard-meta" class="muted small"></p>
       </section>
     </main>
 

@@ -15,8 +15,8 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Query, State},
     http::{
         header::{
-            ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-            CONTENT_TYPE, COOKIE, RANGE, SET_COOKIE,
+            ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+            CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, SET_COOKIE,
         },
         request::Parts,
         HeaderMap, HeaderValue, StatusCode,
@@ -28,6 +28,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use futures_util::stream;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rust_embed::RustEmbed;
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
     sync::broadcast,
 };
 use tokio_stream::wrappers::BroadcastStream;
@@ -46,7 +47,10 @@ use crate::{
     clipboard::{ClipboardEntry, SharedClipboard},
     discovery::{detect_local_ips, probe_ble_status, BleStatus, MdnsHandle, NetworkInterfaceInfo},
     error::KirimYakError,
-    fs_ops::{compute_file_sha256, list_directory, stream_zip_archive, DirectoryListing},
+    fs_ops::{
+        compute_file_sha256, list_directory, stream_zip_archive, DirectoryListing,
+        ZipCompressionMode,
+    },
     path_guard::PathGuard,
     qr::generate_qr_svg,
     security::{EphemeralTls, RateLimiter, SessionAuth},
@@ -54,6 +58,7 @@ use crate::{
 
 const SESSION_COOKIE_NAME: &str = "kirimyak_session";
 const UPLOAD_PART_PREFIX: &str = ".kirimyak-part-";
+const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
 
 #[derive(RustEmbed)]
 #[folder = "../../src/web"]
@@ -90,6 +95,7 @@ impl Default for ServerConfig {
 /// Public session details returned to the Host UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    pub device_name: String,
     pub url: String,
     pub mdns_url: Option<String>,
     pub qr_svg: String,
@@ -144,6 +150,7 @@ pub enum ServerEvent {
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub device_name: String,
     pub guard: PathGuard,
     pub auth: SessionAuth,
     pub rate_limiter: Arc<RateLimiter>,
@@ -151,6 +158,39 @@ pub(crate) struct AppState {
     pub tls_enabled: bool,
     pub last_activity_epoch: Arc<AtomicU64>,
     pub events_tx: broadcast::Sender<ServerEvent>,
+}
+
+fn detect_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "android") {
+                "Android KirimYak".to_string()
+            } else {
+                "KirimYak Host".to_string()
+            }
+        })
+}
+
+fn bind_tuned_listener(addr: SocketAddr) -> Result<std::net::TcpListener, KirimYakError> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    let listener: std::net::TcpListener = sock.into();
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 impl AppState {
@@ -248,10 +288,10 @@ impl KirimYakServer {
         let (events_tx, _) = broadcast::channel(128);
         let last_activity_epoch = Arc::new(AtomicU64::new(now_epoch_secs()));
 
-        // Bind socket on 0.0.0.0:<port> so both LAN IP and localhost/mDNS work reliably.
+        let device_name = detect_device_name();
+        // Bind tuned high-throughput TCP socket on 0.0.0.0:<port>.
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
-        let std_listener = std::net::TcpListener::bind(bind_addr)?;
-        std_listener.set_nonblocking(true)?;
+        let std_listener = bind_tuned_listener(bind_addr)?;
         let actual_port = std_listener.local_addr()?.port();
 
         let scheme = if config.enable_tls { "https" } else { "http" };
@@ -275,6 +315,7 @@ impl KirimYakServer {
         let mdns_handle = if config.enable_mdns {
             MdnsHandle::register(
                 &format!("KirimYak-{actual_port}"),
+                &device_name,
                 primary_ip,
                 actual_port,
                 config.enable_tls,
@@ -299,6 +340,7 @@ impl KirimYakServer {
         .await;
 
         let state = AppState {
+            device_name: device_name.clone(),
             guard,
             auth: auth.clone(),
             rate_limiter: Arc::new(RateLimiter::new()),
@@ -355,6 +397,7 @@ impl KirimYakServer {
         };
 
         let info = SessionInfo {
+            device_name,
             url: url.clone(),
             mdns_url,
             qr_svg,
@@ -406,6 +449,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
             post(api_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/mkdir", post(api_mkdir))
+        .route("/api/speedtest/ping", get(api_speedtest_ping))
+        .route("/api/speedtest/download", get(api_speedtest_download))
+        .route(
+            "/api/speedtest/upload",
+            post(api_speedtest_upload).layer(DefaultBodyLimit::disable()),
+        )
         .route(
             "/api/clipboard",
             get(api_get_clipboard).post(api_set_clipboard),
@@ -580,6 +629,7 @@ async fn api_session(
         .unwrap_or_else(|| "Shared".to_string());
     Ok(Json(serde_json::json!({
         "app": "KirimYak",
+        "device_name": state.device_name,
         "root_name": root_name,
         "tls": state.tls_enabled,
         "pin_required": state.auth.pin.is_some(),
@@ -705,7 +755,7 @@ async fn api_download(
     };
 
     let limited = file.take(length);
-    let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+    let stream = ReaderStream::with_capacity(limited, TRANSFER_BUFFER_SIZE);
     let body = Body::from_stream(stream);
 
     if start == 0 {
@@ -735,6 +785,7 @@ async fn api_download(
 #[derive(Deserialize)]
 struct ZipRequest {
     paths: Vec<String>,
+    compression: Option<String>,
 }
 
 async fn api_download_zip(
@@ -746,7 +797,11 @@ async fn api_download_zip(
 ) -> Result<Response, KirimYakError> {
     require_auth(&state, &headers, q.token.as_deref())?;
     let count = payload.paths.len();
-    let stream = stream_zip_archive(state.guard.clone(), payload.paths).await?;
+    let mode = match payload.compression.as_deref() {
+        Some("deflate") => ZipCompressionMode::CompactDeflate,
+        _ => ZipCompressionMode::FastStore,
+    };
+    let stream = stream_zip_archive(state.guard.clone(), payload.paths, mode).await?;
 
     let _ = state.events_tx.send(ServerEvent::ZipDownloaded {
         items: count,
@@ -825,25 +880,42 @@ async fn api_upload(
 
     let overwrite = q.overwrite.unwrap_or(false);
     let mut uploaded = Vec::new();
+    let mut pending_relpath: Option<String> = None;
 
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| KirimYakError::BadRequest(format!("Multipart error: {e}")))?
     {
+        if field.name() == Some("relpath") {
+            let text = field
+                .text()
+                .await
+                .map_err(|e| KirimYakError::BadRequest(format!("Invalid relpath field: {e}")))?;
+            let trimmed = text.trim().trim_start_matches('/').trim_start_matches('\\');
+            if !trimmed.is_empty() {
+                pending_relpath = Some(trimmed.to_string());
+            }
+            continue;
+        }
+
         let Some(raw_name) = field.file_name().map(|s| s.to_string()) else {
             continue;
         };
-        let base_name = Path::new(&raw_name)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| KirimYakError::BadRequest("Invalid uploaded filename".to_string()))?;
+        let requested_rel = pending_relpath.take().unwrap_or_else(|| {
+            Path::new(&raw_name)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        if requested_rel.is_empty() {
+            return Err(KirimYakError::BadRequest("Invalid uploaded filename".to_string()));
+        }
 
         let rel_dest = if target_dir_rel.is_empty() {
-            base_name.clone()
+            requested_rel.clone()
         } else {
-            format!("{}/{}", target_dir_rel.trim_end_matches('/'), base_name)
+            format!("{}/{}", target_dir_rel.trim_end_matches('/'), requested_rel)
         };
 
         let validated_dest = state.guard.resolve_destination(&rel_dest)?;
@@ -863,7 +935,8 @@ async fn api_upload(
             .unwrap_or(state.guard.root())
             .join(temp_name);
 
-        let mut file = File::create(&temp_path).await?;
+        let file = File::create(&temp_path).await?;
+        let mut writer = BufWriter::with_capacity(TRANSFER_BUFFER_SIZE, file);
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
 
@@ -876,10 +949,10 @@ async fn api_upload(
                 state.touch_activity();
                 hasher.update(&chunk);
                 total_bytes += chunk.len() as u64;
-                file.write_all(&chunk).await?;
+                writer.write_all(&chunk).await?;
             }
-            file.flush().await?;
-            drop(file);
+            writer.flush().await?;
+            drop(writer);
             Ok(())
         }
         .await;
@@ -895,7 +968,7 @@ async fn api_upload(
         let saved_name = final_dest
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or(base_name);
+            .unwrap_or(requested_rel);
 
         let _ = state.events_tx.send(ServerEvent::FileUploaded {
             path: rel_saved.clone(),
@@ -933,6 +1006,78 @@ async fn api_mkdir(
     tokio::fs::create_dir_all(&dest).await?;
     let rel = state.guard.to_relative_string(&dest)?;
     Ok(Json(serde_json::json!({ "created": rel })))
+}
+
+#[derive(Deserialize)]
+struct SpeedTestQuery {
+    mb: Option<u64>,
+    token: Option<String>,
+}
+
+async fn api_speedtest_ping(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<serde_json::Value>, KirimYakError> {
+    require_auth(&state, &headers, q.token.as_deref())?;
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    Ok(Json(serde_json::json!({ "ok": true, "server_ts_ms": ts_ms })))
+}
+
+async fn api_speedtest_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SpeedTestQuery>,
+) -> Result<Response, KirimYakError> {
+    require_auth(&state, &headers, q.token.as_deref())?;
+    let mb = q.mb.unwrap_or(32).clamp(1, 512);
+    let total_bytes = mb * 1024 * 1024;
+    let chunk = Bytes::from(vec![0xA5u8; TRANSFER_BUFFER_SIZE]);
+    let body_stream = stream::iter((0..mb as usize).map(move |_| {
+        Ok::<Bytes, std::io::Error>(chunk.clone())
+    }));
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_LENGTH, total_bytes.to_string())
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(body_stream))
+        .map_err(|e| KirimYakError::Internal(e.to_string()))
+}
+
+async fn api_speedtest_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: Body,
+) -> Result<Json<serde_json::Value>, KirimYakError> {
+    require_auth(&state, &headers, q.token.as_deref())?;
+    let started = std::time::Instant::now();
+    let mut data_stream = body.into_data_stream();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| KirimYakError::BadRequest(format!("Speedtest stream error: {e}")))?;
+        state.touch_activity();
+        total_bytes += chunk.len() as u64;
+    }
+
+    let elapsed = started.elapsed();
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+    let mib_per_sec = (total_bytes as f64) / (secs * 1024.0 * 1024.0);
+
+    Ok(Json(serde_json::json!({
+        "bytes": total_bytes,
+        "duration_ms": elapsed.as_millis() as u64,
+        "mbps": mbps,
+        "mib_per_sec": mib_per_sec,
+    })))
 }
 
 async fn api_get_clipboard(
@@ -1190,5 +1335,57 @@ mod tests {
         assert_eq!(&dl[..], b"encrypted");
 
         handle.stop("tls test complete").await;
+    }
+
+    #[tokio::test]
+    async fn p2p_client_storage_access_and_speedtest() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        std::fs::write(host_dir.path().join("movie.bin"), vec![7u8; 256 * 1024]).unwrap();
+        std::fs::write(peer_dir.path().join("send_me.txt"), b"p2p upload payload").unwrap();
+
+        let cfg = ServerConfig {
+            shared_dir: host_dir.path().to_path_buf(),
+            port: 0,
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            enable_tls: false,
+            enable_pin: true,
+            custom_pin: Some("5678".into()),
+            enable_mdns: false,
+            idle_timeout_secs: 60,
+        };
+
+        let handle = KirimYakServer::start(cfg).await.unwrap();
+        let conn = crate::peer::PeerConnection::connect(&handle.info.url, Some("5678"))
+            .await
+            .unwrap();
+
+        let listing = conn.list_files("").await.unwrap();
+        assert!(listing.entries.iter().any(|e| e.name == "movie.bin"));
+
+        let dl_res = conn
+            .download_file("movie.bin", peer_dir.path(), false)
+            .await
+            .unwrap();
+        assert_eq!(dl_res.bytes, 256 * 1024);
+        assert!(peer_dir.path().join("movie.bin").is_file());
+
+        let ul_res = conn
+            .upload_file(&peer_dir.path().join("send_me.txt"), "")
+            .await
+            .unwrap();
+        assert_eq!(ul_res.bytes, b"p2p upload payload".len() as u64);
+        assert_eq!(
+            std::fs::read(host_dir.path().join("send_me.txt")).unwrap(),
+            b"p2p upload payload"
+        );
+
+        let bench = conn.run_speedtest(4).await.unwrap();
+        assert_eq!(bench.download_bytes, 4 * 1024 * 1024);
+        assert_eq!(bench.upload_bytes, 4 * 1024 * 1024);
+        assert!(bench.download_mbps > 0.0);
+        assert!(bench.upload_mbps > 0.0);
+
+        handle.stop("p2p test complete").await;
     }
 }

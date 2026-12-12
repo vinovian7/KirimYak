@@ -15,7 +15,16 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{error::KirimYakError, path_guard::PathGuard};
 
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Compression strategy for Auto-ZIP bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipCompressionMode {
+    /// Zero-CPU wire-speed ZIP packaging (`CompressionMethod::Stored`).
+    FastStore,
+    /// Smaller archive size using Deflate compression.
+    CompactDeflate,
+}
 
 /// Metadata for a file or directory entry returned to the Web Client.
 #[derive(Debug, Clone, Serialize)]
@@ -146,11 +155,12 @@ pub async fn compute_file_sha256(path: &Path) -> Result<String, KirimYakError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Builds a ZIP archive in an unlinked delete-on-close temporary file and streams it in 64 KB chunks
+/// Builds a ZIP archive in an unlinked delete-on-close temporary file and streams it in 1 MiB chunks
 /// so memory usage remains constant regardless of total archive size.
 pub async fn stream_zip_archive(
     guard: PathGuard,
     rel_paths: Vec<String>,
+    mode: ZipCompressionMode,
 ) -> Result<ReaderStream<File>, KirimYakError> {
     if rel_paths.is_empty() {
         return Err(KirimYakError::BadRequest(
@@ -172,7 +182,11 @@ pub async fn stream_zip_archive(
     let std_file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, KirimYakError> {
         let temp_file = tempfile::tempfile()?;
         let mut zip = ZipWriter::new(temp_file);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let method = match mode {
+            ZipCompressionMode::FastStore => CompressionMethod::Stored,
+            ZipCompressionMode::CompactDeflate => CompressionMethod::Deflated,
+        };
+        let options = SimpleFileOptions::default().compression_method(method);
         let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
 
         for (abs_path, base_name) in targets {
@@ -259,9 +273,13 @@ mod tests {
         assert_eq!(hash, expected);
 
         let guard = PathGuard::new(dir.path()).unwrap();
-        let mut stream = stream_zip_archive(guard, vec!["folder".into()])
-            .await
-            .unwrap();
+        let mut stream = stream_zip_archive(
+            guard,
+            vec!["folder".into()],
+            ZipCompressionMode::FastStore,
+        )
+        .await
+        .unwrap();
         let mut zip_bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
             let b: Bytes = chunk.unwrap();

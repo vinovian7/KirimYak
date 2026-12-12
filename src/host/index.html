@@ -3,156 +3,354 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>KirimYak — Host Control</title>
+  <title>KirimYak — Quick Share &amp; P2P Transfer</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="host-shell">
-    <header class="host-header">
-      <div class="brand">
-        <div class="logo-badge">KY</div>
-        <div>
-          <h1>KirimYak Host</h1>
-          <p class="muted">Zero-Friction Cross-Platform File Transfer (Wi-Fi + BLE)</p>
+  <div class="app-layout">
+    <!-- Adaptive Navigation (Sidebar on Desktop, Bottom Bar on Mobile) -->
+    <aside class="nav-rail" aria-label="Navigasi Utama">
+      <div class="rail-brand">
+        <div class="logo-badge" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
+            <path d="M7 12h13l-4-4m9 12H12l4 4" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="rail-title">
+          <strong>KirimYak</strong>
+          <span>Quick Share + P2P</span>
         </div>
       </div>
-      <div class="header-status">
-        <span id="server-status-pill" class="pill pill-idle">Server Nonaktif</span>
+
+      <nav class="nav-items">
+        <button class="nav-btn is-active" data-tab="share" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          <span>Berbagi</span>
+        </button>
+        <button class="nav-btn" data-tab="p2p" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          <span>Peer P2P</span>
+        </button>
+        <button class="nav-btn" data-tab="speed" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          <span>Uji Kecepatan</span>
+        </button>
+        <button class="nav-btn" data-tab="activity" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/></svg>
+          <span>Clipboard &amp; Log</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button">Mode Gelap</button>
       </div>
-    </header>
+    </aside>
 
-    <div class="host-grid">
-      <!-- Left Column: Session Config & Controls -->
-      <section class="card stack">
-        <h2>Konfigurasi Sesi Berbagi</h2>
-
-        <div id="storage-permission-banner" class="permission-banner hidden">
-          <div>
-            <strong>Izin Akses File Belum Aktif</strong>
-            <p class="muted small">Tanpa izin "Akses Semua File", Android hanya menampilkan folder dan menyembunyikan file di Download/Dokumen.</p>
-          </div>
-          <button id="grant-storage-btn" class="btn btn-primary btn-sm" type="button">Aktifkan Izin</button>
+    <!-- Main Content -->
+    <div class="main-wrap">
+      <header class="top-header">
+        <div class="header-meta">
+          <h1 id="view-title">Berbagi Cepat (Host)</h1>
+          <p id="device-mode-label" class="muted small">Mendeteksi perangkat &amp; jaringan…</p>
         </div>
-
-        <div class="field">
-          <span>Folder yang Dibagikan</span>
-          <div class="input-row">
-            <input id="shared-dir-input" type="text" placeholder="Pilih folder untuk dibagikan…" />
-            <button id="browse-dir-btn" class="btn btn-ghost" type="button">Pilih Folder</button>
-          </div>
+        <div class="header-badges">
+          <span id="peer-status-pill" class="pill pill-idle hidden">Peer Terhubung</span>
+          <span id="server-status-pill" class="pill pill-idle">Host Nonaktif</span>
         </div>
+      </header>
 
-        <div class="two-col">
-          <label class="field">
-            <span>Interface Jaringan (Wi-Fi / Hotspot)</span>
-            <select id="interface-select"></select>
-          </label>
-          <label class="field">
-            <span>Port Lokal</span>
-            <input id="port-input" type="number" min="1024" max="65535" value="8443" />
-          </label>
-        </div>
-
-        <div class="two-col">
-          <label class="field">
-            <span>Auto-Cleanup Idle (detik, 0 = mati)</span>
-            <input id="timeout-input" type="number" min="0" max="86400" value="1800" />
-          </label>
-          <label class="field">
-            <span>PIN Kustom (opsional, 4 digit)</span>
-            <input id="custom-pin-input" type="text" maxlength="4" pattern="[0-9]*" placeholder="Acak otomatis" />
-          </label>
-        </div>
-
-        <div class="toggles">
-          <label class="toggle"><input id="tls-toggle" type="checkbox" checked /> Ephemeral HTTPS (TLS)</label>
-          <label class="toggle"><input id="pin-toggle" type="checkbox" checked /> Wajib PIN 4-Digit</label>
-          <label class="toggle"><input id="mdns-toggle" type="checkbox" checked /> mDNS (kirimyak.local)</label>
-        </div>
-
-        <div class="action-row">
-          <button id="start-btn" class="btn btn-primary" type="button">Mulai Berbagi</button>
-          <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop &amp; Hapus Sesi</button>
-        </div>
-
-        <hr class="divider" />
-
-        <div class="ble-panel">
-          <div class="panel-head">
-            <div>
-              <h3>Bluetooth Low Energy (BLE) &amp; OBEX</h3>
-              <p id="ble-status-text" class="muted small">Memeriksa adaptor BLE…</p>
+      <!-- TAB 1: QUICK SHARE HOST -->
+      <main id="tab-share" class="tab-panel is-active">
+        <div class="share-grid">
+          <section class="card stack">
+            <div class="panel-head">
+              <h2>Pengaturan Host</h2>
+              <button id="refresh-net-btn" class="btn btn-ghost btn-sm" type="button">Segarkan Jaringan</button>
             </div>
-            <button id="ble-scan-btn" class="btn btn-ghost btn-sm" type="button">Pindai BLE Sekitar</button>
-          </div>
-          <div id="ble-devices-list" class="ble-list"></div>
-        </div>
-      </section>
 
-      <!-- Middle Column: QR Code & Connection Info -->
-      <section id="qr-section-card" class="card stack qr-section">
-        <div class="panel-head">
-          <h2>Pindai QR Code</h2>
-          <span class="muted small">Kamera HP / Browser</span>
-        </div>
-        <div id="qr-container" class="qr-box">
-          <p class="muted">Tekan <strong>Mulai Berbagi</strong> untuk membuat QR Code sesi &amp; sertifikat TLS sementara.</p>
-        </div>
-
-        <div id="session-details" class="session-details hidden stack">
-          <div class="detail-item">
-            <span class="muted small">URL Sesi (Token)</span>
-            <div class="input-row">
-              <input id="session-url-input" type="text" readonly />
-              <button id="copy-url-btn" class="btn btn-ghost btn-sm" type="button">Salin</button>
+            <div id="storage-permission-banner" class="permission-banner hidden">
+              <div>
+                <strong>Izin Akses File Belum Aktif</strong>
+                <p class="muted small">Aktifkan izin "Akses Semua File" di Android agar semua file terbaca penuh.</p>
+              </div>
+              <button id="grant-storage-btn" class="btn btn-primary btn-sm" type="button">Aktifkan Izin</button>
             </div>
-          </div>
 
-          <div class="detail-badges">
-            <div class="stat-box">
-              <span class="muted small">PIN Sesi</span>
-              <strong id="pin-display" class="pin-value">----</strong>
+            <div class="field">
+              <span>Folder yang Dibagikan</span>
+              <div class="input-row">
+                <input id="shared-dir-input" type="text" placeholder="Pilih folder untuk dibagikan…" />
+                <button id="browse-dir-btn" class="btn btn-ghost" type="button">Pilih</button>
+              </div>
             </div>
-            <div class="stat-box">
-              <span class="muted small">mDNS Lokal</span>
-              <strong id="mdns-display" class="mono small wrap-anywhere">-</strong>
+
+            <div class="two-col">
+              <label class="field">
+                <span>Jalur Jaringan (Kabel / Wi-Fi)</span>
+                <select id="interface-select"></select>
+              </label>
+              <label class="field">
+                <span>Port Lokal</span>
+                <input id="port-input" type="number" min="1024" max="65535" value="8443" />
+              </label>
             </div>
+
+            <div class="two-col">
+              <label class="field">
+                <span>Auto-Cleanup Idle (detik, 0 = mati)</span>
+                <input id="timeout-input" type="number" min="0" max="86400" value="1800" />
+              </label>
+              <label class="field">
+                <span>PIN Kustom (opsional, 4 digit)</span>
+                <input id="custom-pin-input" type="text" maxlength="4" pattern="[0-9]*" placeholder="Acak otomatis" />
+              </label>
+            </div>
+
+            <div class="toggles">
+              <label class="toggle"><input id="tls-toggle" type="checkbox" checked /> Enkripsi HTTPS (nonaktifkan untuk kecepatan kabel/LAN maksimal)</label>
+              <label class="toggle"><input id="pin-toggle" type="checkbox" checked /> Wajib PIN 4-Digit</label>
+              <label class="toggle"><input id="mdns-toggle" type="checkbox" checked /> mDNS (kirimyak.local)</label>
+            </div>
+
+            <div class="action-row">
+              <button id="start-btn" class="btn btn-primary" type="button">Mulai Berbagi</button>
+              <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop Sesi</button>
+            </div>
+
+            <div id="cable-host-box" class="cable-box">
+              <div class="panel-head">
+                <div>
+                  <strong>Jalur Kabel USB (ADB / Ethernet)</strong>
+                  <p id="adb-status-text" class="muted small">Memeriksa perangkat USB kabel…</p>
+                </div>
+                <button id="adb-reverse-btn" class="btn btn-ghost btn-sm" type="button">Tunnel Kabel USB</button>
+              </div>
+              <p id="adb-reverse-result" class="muted small hidden"></p>
+            </div>
+          </section>
+
+          <section id="qr-section-card" class="card stack qr-section">
+            <div class="panel-head">
+              <h2>Pindai / Hubungkan</h2>
+              <span class="muted small">Tanpa instalasi di perangkat lawan</span>
+            </div>
+            <div id="qr-container" class="qr-box">
+              <p class="muted">Tekan <strong>Mulai Berbagi</strong> untuk membuat QR Code sesi &amp; tautan transfer berkecepatan tinggi.</p>
+            </div>
+
+            <div id="session-details" class="session-details hidden stack">
+              <div class="detail-item">
+                <span class="muted small">URL Sesi (Wi-Fi / Kabel)</span>
+                <div class="input-row">
+                  <input id="session-url-input" type="text" readonly />
+                  <button id="copy-url-btn" class="btn btn-ghost btn-sm" type="button">Salin</button>
+                </div>
+              </div>
+
+              <div class="detail-badges">
+                <div class="stat-box">
+                  <span class="muted small">PIN Sesi</span>
+                  <strong id="pin-display" class="pin-value">----</strong>
+                </div>
+                <div class="stat-box">
+                  <span class="muted small">mDNS Lokal</span>
+                  <strong id="mdns-display" class="mono small wrap-anywhere">-</strong>
+                </div>
+              </div>
+
+              <details class="tls-details">
+                <summary class="muted small">Detail Keamanan TLS &amp; BLE</summary>
+                <code id="tls-fp-display" class="fp-code">-</code>
+              </details>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- TAB 2: PEER-TO-PEER (DUAL STORAGE ACCESS) -->
+      <main id="tab-p2p" class="tab-panel">
+        <div class="stack">
+          <section class="card stack">
+            <div class="panel-head">
+              <div>
+                <h2>Perangkat Terdekat (Quick Share P2P)</h2>
+                <p class="muted small">Temukan perangkat KirimYak lain di Wi-Fi, Hotspot, atau hubungkan lewat Kabel USB.</p>
+              </div>
+              <div class="btn-group">
+                <button id="scan-peers-btn" class="btn btn-primary btn-sm" type="button">Pindai Peer</button>
+                <button id="adb-forward-btn" class="btn btn-ghost btn-sm" type="button">Kabel USB (ADB)</button>
+              </div>
+            </div>
+
+            <div id="nearby-peers-list" class="nearby-grid">
+              <div class="muted small">Klik <strong>Pindai Peer</strong> untuk mencari perangkat KirimYak di jaringan sekitar.</div>
+            </div>
+
+            <div class="peer-connect-row">
+              <input id="peer-url-input" type="text" placeholder="Atau tempel URL / IP:Port Peer (mis. http://192.168.1.12:8443)" />
+              <input id="peer-pin-input" type="text" maxlength="4" placeholder="PIN" class="pin-short-input" />
+              <button id="peer-connect-btn" class="btn btn-primary" type="button">Hubungkan</button>
+              <button id="peer-disconnect-btn" class="btn btn-danger hidden" type="button">Putuskan</button>
+            </div>
+            <p id="peer-connection-msg" class="muted small"></p>
+          </section>
+
+          <div class="p2p-mobile-switch">
+            <button id="p2p-show-remote-btn" class="btn btn-primary btn-sm" type="button">Storage Peer</button>
+            <button id="p2p-show-local-btn" class="btn btn-ghost btn-sm" type="button">Storage Perangkat Ini</button>
           </div>
 
-          <details class="tls-details">
-            <summary class="muted small">Detail Keamanan TLS (SHA-256)</summary>
-            <code id="tls-fp-display" class="fp-code">-</code>
-          </details>
-        </div>
-      </section>
+          <div class="p2p-panes">
+            <!-- Remote Peer Storage -->
+            <section id="p2p-remote-pane" class="card stack">
+              <div class="panel-head">
+                <div>
+                  <h3>Storage Peer (Remote)</h3>
+                  <p id="remote-peer-subtitle" class="muted small">Belum terhubung ke perangkat peer</p>
+                </div>
+                <button id="remote-refresh-btn" class="btn btn-ghost btn-sm" type="button" disabled>Segarkan</button>
+              </div>
+              <div class="input-row">
+                <button id="remote-up-btn" class="btn btn-ghost btn-sm" type="button" disabled>↑ Naik</button>
+                <input id="remote-path-input" type="text" readonly placeholder="/" />
+              </div>
+              <div id="remote-file-list" class="explorer-list">
+                <div class="muted small">Hubungkan ke Peer untuk menjelajahi dan mengunduh file dari storagenya.</div>
+              </div>
+            </section>
 
-      <!-- Right Column: Shared Clipboard & Live Activity Logs -->
-      <section class="card stack">
-        <div class="panel-head">
-          <div>
-            <h3>Shared Clipboard</h3>
-            <p class="muted small">Sinkronisasi teks &amp; tautan dua arah.</p>
+            <!-- Local Storage (Push to Peer) -->
+            <section id="p2p-local-pane" class="card stack">
+              <div class="panel-head">
+                <div>
+                  <h3>Storage Perangkat Ini (Lokal)</h3>
+                  <p class="muted small">Pilih file untuk dikirim langsung ke folder Peer yang sedang terbuka.</p>
+                </div>
+                <button id="local-refresh-btn" class="btn btn-ghost btn-sm" type="button">Segarkan</button>
+              </div>
+              <div class="input-row">
+                <button id="local-up-btn" class="btn btn-ghost btn-sm" type="button">↑ Naik</button>
+                <input id="local-path-input" type="text" readonly />
+              </div>
+              <div id="local-file-list" class="explorer-list"></div>
+            </section>
           </div>
-          <button id="sync-os-cb-btn" class="btn btn-ghost btn-sm" type="button">Tempel dari OS</button>
         </div>
-        <textarea id="host-clipboard-text" rows="4" placeholder="Ketik atau tempel teks untuk dikirim ke browser Client…"></textarea>
-        <div class="action-row">
-          <button id="send-clipboard-btn" class="btn btn-primary btn-sm" type="button">Kirim ke Client</button>
-          <button id="copy-host-cb-btn" class="btn btn-ghost btn-sm" type="button">Salin ke OS</button>
-        </div>
+      </main>
 
-        <hr class="divider" />
+      <!-- TAB 3: SPEED TEST -->
+      <main id="tab-speed" class="tab-panel">
+        <div class="speed-layout">
+          <section class="card stack">
+            <div class="panel-head">
+              <div>
+                <h2>Uji Kecepatan Transfer Data</h2>
+                <p class="muted small">Ukur latensi (Ping/Jitter), kecepatan unduh, dan kecepatan unggah secara real-time melalui jalur kabel maupun nirkabel.</p>
+              </div>
+            </div>
 
-        <div class="panel-head">
-          <h3>Log Aktivitas Real-Time</h3>
-          <button id="clear-logs-btn" class="btn btn-ghost btn-sm" type="button">Bersihkan</button>
+            <div class="speed-controls">
+              <label class="field">
+                <span>Target Pengujian (kosongkan untuk Peer aktif / Host sendiri)</span>
+                <input id="speed-url-input" type="text" placeholder="Otomatis dari Peer terhubung atau Host aktif" />
+              </label>
+              <label class="field">
+                <span>PIN Target (opsional)</span>
+                <input id="speed-pin-input" type="text" maxlength="4" placeholder="PIN" />
+              </label>
+              <label class="field">
+                <span>Ukuran Uji</span>
+                <select id="speed-size-select">
+                  <option value="16">16 MB (Cepat)</option>
+                  <option value="32" selected>32 MB (Standar)</option>
+                  <option value="64">64 MB (Akurat)</option>
+                  <option value="128">128 MB (Kabel / Wi-Fi 6)</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="action-row">
+              <button id="run-speedtest-btn" class="btn btn-primary" type="button">Mulai Uji Kecepatan</button>
+            </div>
+
+            <div id="speed-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-bar"><div id="speed-progress-fill" class="progress-fill indeterminate"></div></div>
+              <span id="speed-status-text" class="muted small">Mengukur…</span>
+            </div>
+
+            <div class="speed-metrics">
+              <div class="metric-card">
+                <span class="muted small">Ping &amp; Jitter</span>
+                <strong id="metric-ping" class="metric-value">- ms</strong>
+                <span id="metric-jitter" class="muted small">Jitter: -</span>
+              </div>
+              <div class="metric-card accent-dl">
+                <span class="muted small">Kecepatan Unduh</span>
+                <strong id="metric-dl-mbs" class="metric-value">- MB/s</strong>
+                <span id="metric-dl-mbps" class="muted small">- Mbps</span>
+              </div>
+              <div class="metric-card accent-ul">
+                <span class="muted small">Kecepatan Unggah</span>
+                <strong id="metric-ul-mbs" class="metric-value">- MB/s</strong>
+                <span id="metric-ul-mbps" class="muted small">- Mbps</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card stack">
+            <div class="panel-head">
+              <h3>Riwayat Pengujian</h3>
+              <button id="clear-speed-history-btn" class="btn btn-ghost btn-sm" type="button">Bersihkan</button>
+            </div>
+            <div id="speed-history-list" class="activity-log">
+              <div class="muted small">Belum ada riwayat pengujian.</div>
+            </div>
+          </section>
         </div>
-        <div id="activity-log" class="activity-log"></div>
-      </section>
+      </main>
+
+      <!-- TAB 4: CLIPBOARD, BLE & ACTIVITY -->
+      <main id="tab-activity" class="tab-panel">
+        <div class="two-pane-desktop">
+          <section class="card stack">
+            <div class="panel-head">
+              <div>
+                <h3>Shared Clipboard</h3>
+                <p class="muted small">Sinkronisasi teks &amp; tautan dua arah secara real-time.</p>
+              </div>
+              <button id="sync-os-cb-btn" class="btn btn-ghost btn-sm" type="button">Tempel dari OS</button>
+            </div>
+            <textarea id="host-clipboard-text" rows="5" placeholder="Ketik atau tempel teks untuk dikirim ke Client…"></textarea>
+            <div class="action-row">
+              <button id="send-clipboard-btn" class="btn btn-primary btn-sm" type="button">Kirim ke Client</button>
+              <button id="copy-host-cb-btn" class="btn btn-ghost btn-sm" type="button">Salin ke OS</button>
+            </div>
+
+            <hr class="divider" />
+
+            <div class="panel-head">
+              <div>
+                <h3>Bluetooth Low Energy (BLE)</h3>
+                <p id="ble-status-text" class="muted small">Memeriksa adaptor BLE…</p>
+              </div>
+              <button id="ble-scan-btn" class="btn btn-ghost btn-sm" type="button">Pindai BLE</button>
+            </div>
+            <div id="ble-devices-list" class="ble-list"></div>
+          </section>
+
+          <section class="card stack">
+            <div class="panel-head">
+              <h3>Log Aktivitas &amp; Transfer</h3>
+              <button id="clear-logs-btn" class="btn btn-ghost btn-sm" type="button">Bersihkan</button>
+            </div>
+            <div id="activity-log" class="activity-log tall-log"></div>
+          </section>
+        </div>
+      </main>
     </div>
   </div>
 
-  <!-- In-App Folder Picker Modal (Android & fallback) -->
+  <!-- In-App Folder Picker Modal -->
   <div id="folder-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="picker-title">
     <div class="modal-card stack">
       <div class="panel-head">
@@ -173,6 +371,7 @@
     </div>
   </div>
 
+  <div id="host-toast" class="toast hidden"></div>
   <script src="app.js"></script>
 </body>
 </html>
