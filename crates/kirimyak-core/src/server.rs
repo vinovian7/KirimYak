@@ -1,10 +1,11 @@
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +17,7 @@ use axum::{
     http::{
         header::{
             ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
-            CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, SET_COOKIE,
+            CONTENT_RANGE, CONTENT_TYPE, COOKIE, RANGE, SET_COOKIE, USER_AGENT,
         },
         request::Parts,
         HeaderMap, HeaderValue, StatusCode,
@@ -58,7 +59,7 @@ use crate::{
 
 const SESSION_COOKIE_NAME: &str = "kirimyak_session";
 const UPLOAD_PART_PREFIX: &str = ".kirimyak-part-";
-const TRANSFER_BUFFER_SIZE: usize = 1024 * 1024;
+const TRANSFER_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
 #[derive(RustEmbed)]
 #[folder = "../../src/web"]
@@ -111,6 +112,18 @@ pub struct SessionInfo {
     pub ble: BleStatus,
 }
 
+/// Metadata for a Client device currently connected to this Host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedClientInfo {
+    pub id: String,
+    pub ip: String,
+    pub device_name: String,
+    pub role: String,
+    pub user_agent: String,
+    pub connected_at_epoch: u64,
+    pub last_seen_epoch: u64,
+}
+
 /// Real-time events emitted by the core server to the Host UI / logs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -124,6 +137,9 @@ pub enum ServerEvent {
     },
     AuthFailed {
         client_ip: String,
+    },
+    ClientConnected {
+        client: ConnectedClientInfo,
     },
     FileDownloaded {
         path: String,
@@ -157,10 +173,12 @@ pub(crate) struct AppState {
     pub clipboard: SharedClipboard,
     pub tls_enabled: bool,
     pub last_activity_epoch: Arc<AtomicU64>,
+    pub connected_clients: Arc<RwLock<HashMap<String, ConnectedClientInfo>>>,
     pub events_tx: broadcast::Sender<ServerEvent>,
 }
 
-fn detect_device_name() -> String {
+/// Returns a friendly local device hostname.
+pub fn detect_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
@@ -184,8 +202,8 @@ fn bind_tuned_listener(addr: SocketAddr) -> Result<std::net::TcpListener, KirimY
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_nodelay(true);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
     sock.bind(&addr.into())?;
     sock.listen(1024)?;
     let listener: std::net::TcpListener = sock.into();
@@ -193,10 +211,91 @@ fn bind_tuned_listener(addr: SocketAddr) -> Result<std::net::TcpListener, KirimY
     Ok(listener)
 }
 
+fn infer_client_label(ua: &str, explicit_name: Option<&str>, ip: IpAddr) -> String {
+    if let Some(name) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let lower = ua.to_lowercase();
+    if lower.contains("kirimyakapp") {
+        return format!("KirimYak App ({ip})");
+    }
+    if lower.contains("iphone") || lower.contains("ipad") {
+        return format!("iPhone / iPad ({ip})");
+    }
+    if lower.contains("android") {
+        return format!("Browser Android ({ip})");
+    }
+    if lower.contains("windows") {
+        return format!("Browser Windows ({ip})");
+    }
+    if lower.contains("macintosh") || lower.contains("mac os") {
+        return format!("Browser macOS ({ip})");
+    }
+    if lower.contains("linux") {
+        return format!("Browser Linux ({ip})");
+    }
+    format!("Browser Client ({ip})")
+}
+
 impl AppState {
     fn touch_activity(&self) {
         self.last_activity_epoch
             .store(now_epoch_secs(), Ordering::Relaxed);
+    }
+
+    fn record_client(
+        &self,
+        ip: IpAddr,
+        headers: &HeaderMap,
+        explicit_name: Option<&str>,
+        explicit_role: Option<&str>,
+    ) {
+        let ua = headers
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("Unknown")
+            .to_string();
+        let role = explicit_role
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if ua.to_lowercase().contains("kirimyakapp") {
+                    "app".to_string()
+                } else {
+                    "browser".to_string()
+                }
+            });
+        let device_name = infer_client_label(&ua, explicit_name, ip);
+        let key = format!("{ip}|{role}");
+        let now = now_epoch_secs();
+
+        if let Ok(mut guard) = self.connected_clients.write() {
+            let is_new = !guard.contains_key(&key);
+            let entry = guard.entry(key.clone()).or_insert_with(|| ConnectedClientInfo {
+                id: key,
+                ip: ip.to_string(),
+                device_name: device_name.clone(),
+                role: role.clone(),
+                user_agent: ua.clone(),
+                connected_at_epoch: now,
+                last_seen_epoch: now,
+            });
+            entry.last_seen_epoch = now;
+            if explicit_name.is_some() {
+                entry.device_name = device_name;
+            }
+            if !ua.is_empty() && ua != "Unknown" {
+                entry.user_agent = ua;
+            }
+            let snapshot = entry.clone();
+            drop(guard);
+            if is_new || explicit_name.is_some() {
+                let _ = self
+                    .events_tx
+                    .send(ServerEvent::ClientConnected { client: snapshot });
+            }
+        }
     }
 }
 
@@ -231,6 +330,7 @@ where
 pub struct ServerHandle {
     pub info: SessionInfo,
     pub clipboard: SharedClipboard,
+    connected_clients: Arc<RwLock<HashMap<String, ConnectedClientInfo>>>,
     events_tx: broadcast::Sender<ServerEvent>,
     shutdown_handle: axum_server::Handle,
     mdns_handle: Option<MdnsHandle>,
@@ -242,6 +342,17 @@ impl ServerHandle {
     /// Subscribes to live server events (transfers, auth, clipboard, stop).
     pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Returns the list of currently tracked client devices connected to this Host.
+    pub fn connected_clients(&self) -> Vec<ConnectedClientInfo> {
+        let mut list: Vec<ConnectedClientInfo> = self
+            .connected_clients
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by(|a, b| b.last_seen_epoch.cmp(&a.last_seen_epoch));
+        list
     }
 
     /// Updates the shared clipboard from the Host side and notifies connected Web Clients.
@@ -287,6 +398,7 @@ impl KirimYakServer {
         let clipboard = SharedClipboard::new();
         let (events_tx, _) = broadcast::channel(128);
         let last_activity_epoch = Arc::new(AtomicU64::new(now_epoch_secs()));
+        let connected_clients = Arc::new(RwLock::new(HashMap::new()));
 
         let device_name = detect_device_name();
         // Bind tuned high-throughput TCP socket on 0.0.0.0:<port>.
@@ -347,6 +459,7 @@ impl KirimYakServer {
             clipboard: clipboard.clone(),
             tls_enabled: config.enable_tls,
             last_activity_epoch: last_activity_epoch.clone(),
+            connected_clients: connected_clients.clone(),
             events_tx: events_tx.clone(),
         };
 
@@ -421,6 +534,7 @@ impl KirimYakServer {
         Ok(ServerHandle {
             info,
             clipboard,
+            connected_clients,
             events_tx,
             shutdown_handle,
             mdns_handle,
@@ -440,6 +554,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/api/auth", post(api_auth))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/session", get(api_session))
+        .route("/api/clients", get(api_clients))
         .route("/api/files", get(api_list_files))
         .route("/api/download", get(api_download))
         .route("/api/checksum", get(api_checksum))
@@ -510,6 +625,8 @@ async fn api_health(State(state): State<AppState>) -> Json<HealthResponse> {
 struct AuthRequest {
     token: Option<String>,
     pin: Option<String>,
+    client_name: Option<String>,
+    client_role: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -522,6 +639,7 @@ struct AuthResponse {
 async fn api_auth(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(payload): Json<AuthRequest>,
 ) -> Result<Response, KirimYakError> {
     state.touch_activity();
@@ -539,6 +657,12 @@ async fn api_auth(
     }
 
     state.rate_limiter.record_success(ip);
+    state.record_client(
+        ip,
+        &headers,
+        payload.client_name.as_deref(),
+        payload.client_role.as_deref(),
+    );
     let _ = state.events_tx.send(ServerEvent::AuthSucceeded {
         client_ip: ip.to_string(),
     });
@@ -617,10 +741,12 @@ struct TokenQuery {
 
 async fn api_session(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Result<Json<serde_json::Value>, KirimYakError> {
     require_auth(&state, &headers, q.token.as_deref())?;
+    state.record_client(ip, &headers, None, None);
     let root_name = state
         .guard
         .root()
@@ -634,6 +760,21 @@ async fn api_session(
         "tls": state.tls_enabled,
         "pin_required": state.auth.pin.is_some(),
     })))
+}
+
+async fn api_clients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<Vec<ConnectedClientInfo>>, KirimYakError> {
+    require_auth(&state, &headers, q.token.as_deref())?;
+    let mut list: Vec<ConnectedClientInfo> = state
+        .connected_clients
+        .read()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default();
+    list.sort_by(|a, b| b.last_seen_epoch.cmp(&a.last_seen_epoch));
+    Ok(Json(list))
 }
 
 #[derive(Deserialize)]
@@ -1341,7 +1482,9 @@ mod tests {
     async fn p2p_client_storage_access_and_speedtest() {
         let host_dir = tempfile::tempdir().unwrap();
         let peer_dir = tempfile::tempdir().unwrap();
-        std::fs::write(host_dir.path().join("movie.bin"), vec![7u8; 256 * 1024]).unwrap();
+        // 9 MiB file exercises the 4-stream parallel HTTP Range download path (>= 8 MiB).
+        let big_payload = vec![7u8; 9 * 1024 * 1024 + 123];
+        std::fs::write(host_dir.path().join("movie.bin"), &big_payload).unwrap();
         std::fs::write(peer_dir.path().join("send_me.txt"), b"p2p upload payload").unwrap();
 
         let cfg = ServerConfig {
@@ -1360,6 +1503,11 @@ mod tests {
             .await
             .unwrap();
 
+        // Host must detect the connected client device.
+        let clients = handle.connected_clients();
+        assert!(!clients.is_empty());
+        assert_eq!(clients[0].role, "app");
+
         let listing = conn.list_files("").await.unwrap();
         assert!(listing.entries.iter().any(|e| e.name == "movie.bin"));
 
@@ -1367,8 +1515,11 @@ mod tests {
             .download_file("movie.bin", peer_dir.path(), false)
             .await
             .unwrap();
-        assert_eq!(dl_res.bytes, 256 * 1024);
-        assert!(peer_dir.path().join("movie.bin").is_file());
+        assert_eq!(dl_res.bytes, big_payload.len() as u64);
+        assert_eq!(
+            std::fs::read(peer_dir.path().join("movie.bin")).unwrap(),
+            big_payload
+        );
 
         let ul_res = conn
             .upload_file(&peer_dir.path().join("send_me.txt"), "")
@@ -1380,9 +1531,9 @@ mod tests {
             b"p2p upload payload"
         );
 
-        let bench = conn.run_speedtest(4).await.unwrap();
-        assert_eq!(bench.download_bytes, 4 * 1024 * 1024);
-        assert_eq!(bench.upload_bytes, 4 * 1024 * 1024);
+        let bench = conn.run_speedtest(8).await.unwrap();
+        assert_eq!(bench.download_bytes, 8 * 1024 * 1024);
+        assert_eq!(bench.upload_bytes, 8 * 1024 * 1024);
         assert!(bench.download_mbps > 0.0);
         assert!(bench.upload_mbps > 0.0);
 

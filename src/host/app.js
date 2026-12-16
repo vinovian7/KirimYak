@@ -47,8 +47,11 @@
     pinDisplay: document.getElementById("pin-display"),
     mdnsDisplay: document.getElementById("mdns-display"),
     tlsFpDisplay: document.getElementById("tls-fp-display"),
+    refreshClientsBtn: document.getElementById("refresh-clients-btn"),
+    connectedClientsList: document.getElementById("connected-clients-list"),
     // P2P
     scanPeersBtn: document.getElementById("scan-peers-btn"),
+    p2pExposeSelfBtn: document.getElementById("p2p-expose-self-btn"),
     adbForwardBtn: document.getElementById("adb-forward-btn"),
     nearbyPeersList: document.getElementById("nearby-peers-list"),
     peerUrlInput: document.getElementById("peer-url-input"),
@@ -235,6 +238,11 @@
             break;
           case "auth_succeeded":
             appendLog(`Perangkat terautentikasi: ${p.client_ip}`);
+            refreshConnectedClients();
+            break;
+          case "client_connected":
+            appendLog(`Client terdeteksi: ${p.client?.device_name} (${p.client?.role})`);
+            refreshConnectedClients();
             break;
           case "auth_failed":
             appendLog(`Percobaan login gagal dari: ${p.client_ip}`);
@@ -282,8 +290,31 @@
     } else if (!running) {
       els.qrContainer.innerHTML = '<p class="muted">Sesi berakhir. Sertifikat sementara dan token telah dihapus.</p>';
       els.adbReverseResult.classList.add("hidden");
+      els.connectedClientsList.innerHTML = '<div class="muted small">Belum ada client terhubung.</div>';
     }
+    els.p2pExposeSelfBtn.textContent = running ? "Storage Saya Aktif ✓" : "Bagikan Storage Saya";
   }
+
+  async function refreshConnectedClients() {
+    if (!invoke || !appState.activeSession) return;
+    try {
+      const clients = await invoke("get_connected_clients");
+      els.connectedClientsList.innerHTML = "";
+      if (!clients.length) {
+        els.connectedClientsList.innerHTML = '<div class="muted small">Belum ada client terhubung.</div>';
+        return;
+      }
+      for (const c of clients) {
+        const row = document.createElement("div");
+        row.className = "ble-item";
+        const badge = c.role === "app" ? "KirimYak App" : "Browser";
+        row.innerHTML = `<strong>${c.device_name}</strong> <span class="muted small">• ${badge} • ${c.ip}</span>`;
+        els.connectedClientsList.appendChild(row);
+      }
+    } catch (_) {}
+  }
+
+  els.refreshClientsBtn.addEventListener("click", refreshConnectedClients);
 
   function refreshStoragePermissionBanner() {
     const bridge = window.KirimYakAndroid;
@@ -509,26 +540,41 @@
     els.p2pShowRemoteBtn.className = "btn btn-ghost btn-sm";
   });
 
+  els.p2pExposeSelfBtn.addEventListener("click", () => {
+    if (appState.activeSession) {
+      showToast(`Storage perangkat ini sudah aktif di ${appState.activeSession.ip}:${appState.activeSession.port}`);
+      return;
+    }
+    els.startBtn.click();
+  });
+
   els.scanPeersBtn.addEventListener("click", async () => {
     if (!invoke) return;
-    els.nearbyPeersList.innerHTML = '<div class="muted small">Memindai perangkat KirimYak di jaringan lokal…</div>';
+    els.nearbyPeersList.innerHTML = '<div class="muted small">Memindai perangkat Host &amp; Client via UDP + mDNS…</div>';
     try {
       const peers = await invoke("discover_peers", { timeoutMs: 2200 });
       els.nearbyPeersList.innerHTML = "";
       if (!peers.length) {
-        els.nearbyPeersList.innerHTML = '<div class="muted small">Belum ada peer terdeteksi. Pastikan perangkat lawan sudah menekan "Mulai Berbagi" atau masukkan URL manual di bawah.</div>';
+        els.nearbyPeersList.innerHTML = '<div class="muted small">Belum ada peer terdeteksi di jaringan. Pastikan kedua perangkat di Wi-Fi/Hotspot/Kabel yang sama.</div>';
         return;
       }
       for (const peer of peers) {
         const chip = document.createElement("div");
         chip.className = "peer-chip";
         const info = document.createElement("div");
-        info.innerHTML = `<strong>${peer.device_name}</strong><div class="muted small">${peer.ip}:${peer.port} ${peer.tls ? "🔒" : "⚡"}</div>`;
+        const isHost = peer.role === "host" && peer.port > 0;
+        const roleLabel = isHost ? "Host Siap" : "Client Terdeteksi";
+        const transportLabel = (peer.transport || "wifi").toUpperCase();
+        info.innerHTML = `<strong>${peer.device_name}</strong><div class="muted small">${roleLabel} • ${transportLabel} • ${peer.ip}${isHost ? `:${peer.port}` : ""} (${peer.discovery_source})</div>`;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "btn btn-primary btn-sm";
-        btn.textContent = "Pilih";
+        btn.className = isHost ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+        btn.textContent = isHost ? "Pilih" : "Client";
         btn.onclick = () => {
+          if (!isHost) {
+            showToast(`${peer.device_name} terdeteksi sebagai Client. Tekan "Bagikan Storage Saya" di perangkat tersebut untuk mengakses storagenya.`);
+            return;
+          }
           els.peerUrlInput.value = peer.url;
           if (!peer.pin_required) {
             els.peerPinInput.value = "";

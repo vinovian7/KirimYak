@@ -92,6 +92,7 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           cargo tauri android init --ci
+          cargo tauri icon src-tauri/icons/icon.png
           python3 .github/scripts/configure_android.py
 
       - name: Build Android Release APK (aarch64)

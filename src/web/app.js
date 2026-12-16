@@ -492,56 +492,53 @@
       els.metricPing.textContent = `${pingMs.toFixed(1)} ms`;
       els.metricJitter.textContent = `Jitter: ${jitterMs.toFixed(2)} ms`;
 
-      // Download Benchmark
+      // Parallel Multi-Stream Download Benchmark
+      const streams = mb >= 16 ? 4 : 1;
+      const perStreamMb = Math.max(1, Math.floor(mb / streams));
       els.speedFill.style.width = "35%";
-      els.speedStatus.textContent = `Menguji Unduh (${mb} MB)…`;
+      els.speedStatus.textContent = `Menguji Unduh (${perStreamMb * streams} MB, ${streams} stream)…`;
       const dlStart = performance.now();
-      const dlRes = await apiFetch(`/api/speedtest/download?mb=${mb}`);
-      const reader = dlRes.body.getReader();
-      let dlBytes = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        dlBytes += value.byteLength;
-      }
+      const dlCounts = await Promise.all(
+        Array.from({ length: streams }, async () => {
+          const dlRes = await apiFetch(`/api/speedtest/download?mb=${perStreamMb}`);
+          const reader = dlRes.body.getReader();
+          let count = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            count += value.byteLength;
+          }
+          return count;
+        })
+      );
+      const dlBytes = dlCounts.reduce((a, b) => a + b, 0);
       const dlSecs = Math.max(0.001, (performance.now() - dlStart) / 1000);
       const dlMbs = dlBytes / (1024 * 1024) / dlSecs;
       const dlMbps = (dlBytes * 8) / (dlSecs * 1_000_000);
       els.metricDlMbs.textContent = `${dlMbs.toFixed(1)} MB/s`;
       els.metricDlMbps.textContent = `${dlMbps.toFixed(1)} Mbps`;
 
-      // Upload Benchmark
+      // Parallel Multi-Stream Upload Benchmark
       els.speedFill.style.width = "70%";
-      els.speedStatus.textContent = `Menguji Unggah (${mb} MB)…`;
-      const ulBytes = mb * 1024 * 1024;
-      const ulPayload = new Uint8Array(ulBytes);
-      const ulResult = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        const tok = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
-        const ulStart = performance.now();
-        xhr.open("POST", `/api/speedtest/upload${tok}`);
-        xhr.withCredentials = true;
-        if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const p = 70 + Math.round((e.loaded / e.total) * 30);
-            els.speedFill.style.width = `${p}%`;
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            const secs = Math.max(0.001, (performance.now() - ulStart) / 1000);
-            resolve({
-              mbs: ulBytes / (1024 * 1024) / secs,
-              mbps: (ulBytes * 8) / (secs * 1_000_000),
-            });
-          } else {
-            reject(new Error(`HTTP ${xhr.status}`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("Upload test failed"));
-        xhr.send(ulPayload);
-      });
+      els.speedStatus.textContent = `Menguji Unggah (${perStreamMb * streams} MB, ${streams} stream)…`;
+      const streamBytes = perStreamMb * 1024 * 1024;
+      const ulChunk = new Uint8Array(streamBytes);
+      const tok = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+      const ulStart = performance.now();
+      await Promise.all(
+        Array.from({ length: streams }, () =>
+          apiFetch(`/api/speedtest/upload${tok}`, {
+            method: "POST",
+            body: ulChunk,
+          })
+        )
+      );
+      const ulTotalBytes = streamBytes * streams;
+      const ulSecs = Math.max(0.001, (performance.now() - ulStart) / 1000);
+      const ulResult = {
+        mbs: ulTotalBytes / (1024 * 1024) / ulSecs,
+        mbps: (ulTotalBytes * 8) / (ulSecs * 1_000_000),
+      };
 
       els.metricUlMbs.textContent = `${ulResult.mbs.toFixed(1)} MB/s`;
       els.metricUlMbps.textContent = `${ulResult.mbps.toFixed(1)} Mbps`;

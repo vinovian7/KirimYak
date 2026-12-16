@@ -1,4 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
+};
 
 #[cfg(not(target_os = "android"))]
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
@@ -13,6 +19,8 @@ use crate::error::KirimYakError;
 /// Custom 128-bit UUID representing the KirimYak BLE Service.
 pub const KIRIMYAK_BLE_SERVICE_UUID: &str = "7b8f0001-4b69-7269-6d59-616b-000000000001";
 pub const KIRIMYAK_MDNS_SERVICE_TYPE: &str = "_kirimyak._tcp.local.";
+pub const KIRIMYAK_DISCOVERY_PORT: u16 = 45454;
+const DISCOVERY_PROBE_MAGIC: &[u8] = b"KIRIMYAK_DISCOVER_V1";
 
 /// Active local network interface discovered on the Host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,16 +31,234 @@ pub struct NetworkInterfaceInfo {
     pub transport: String,
 }
 
-/// Nearby KirimYak peer discovered automatically on the LAN / Cable / Hotspot via mDNS.
+/// Nearby KirimYak peer (Host or Client) discovered automatically on LAN / Cable / Hotspot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredPeer {
+    pub node_id: String,
     pub instance_name: String,
     pub device_name: String,
+    pub role: String,
     pub ip: IpAddr,
     pub port: u16,
     pub tls: bool,
     pub pin_required: bool,
     pub url: String,
+    pub transport: String,
+    pub discovery_source: String,
+}
+
+/// Live presence state advertised by every KirimYak instance (both Host and Client).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresenceAnnouncement {
+    pub app: String,
+    pub node_id: String,
+    pub device_name: String,
+    pub role: String,
+    pub ip: IpAddr,
+    pub port: u16,
+    pub tls: bool,
+    pub pin_required: bool,
+    pub url: String,
+    pub transport: String,
+}
+
+/// Keeps KirimYak discoverable on the local network even when acting only as a Client.
+pub struct PeerPresenceService {
+    state: Arc<RwLock<PresenceAnnouncement>>,
+    running: Arc<AtomicBool>,
+    mdns_daemon: Option<ServiceDaemon>,
+    mdns_fullname: RwLock<Option<String>>,
+}
+
+impl PeerPresenceService {
+    /// Starts the background UDP discovery responder (port 45454) and optional mDNS client presence.
+    pub fn start(node_id: String, device_name: String) -> Arc<Self> {
+        let interfaces = detect_local_ips();
+        let primary = interfaces.first();
+        let primary_ip = primary
+            .map(|i| i.ip)
+            .unwrap_or_else(|| IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let transport = primary
+            .map(|i| i.transport.clone())
+            .unwrap_or_else(|| "wifi".to_string());
+
+        let initial = PresenceAnnouncement {
+            app: "KirimYak".to_string(),
+            node_id: node_id.clone(),
+            device_name,
+            role: "client".to_string(),
+            ip: primary_ip,
+            port: 0,
+            tls: false,
+            pin_required: false,
+            url: String::new(),
+            transport,
+        };
+
+        let state = Arc::new(RwLock::new(initial));
+        let running = Arc::new(AtomicBool::new(true));
+        let mdns_daemon = ServiceDaemon::new().ok();
+
+        let service = Arc::new(Self {
+            state: state.clone(),
+            running: running.clone(),
+            mdns_daemon,
+            mdns_fullname: RwLock::new(None),
+        });
+
+        // Register initial client presence via mDNS (with unique node hostname so peers don't collide).
+        service.refresh_mdns();
+
+        // Spawn lightweight UDP responder on 0.0.0.0:45454 for instant LAN/Hotspot discovery.
+        let udp_state = state.clone();
+        let udp_running = running.clone();
+        std::thread::spawn(move || {
+            let Ok(sock) = bind_udp_discovery_socket(KIRIMYAK_DISCOVERY_PORT) else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+            let mut buf = [0u8; 2048];
+            while udp_running.load(Ordering::Relaxed) {
+                if let Ok((len, src)) = sock.recv_from(&mut buf) {
+                    if &buf[..len] == DISCOVERY_PROBE_MAGIC {
+                        let snapshot = udp_state
+                            .read()
+                            .map(|g| g.clone())
+                            .ok();
+                        if let Some(mut ann) = snapshot {
+                            let ips = detect_local_ips();
+                            if ann.port == 0 {
+                                if let Some(first) = ips.first() {
+                                    ann.ip = first.ip;
+                                    ann.transport = first.transport.clone();
+                                }
+                            }
+                            if let Ok(payload) = serde_json::to_vec(&ann) {
+                                let _ = sock.send_to(&payload, src);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        service
+    }
+
+    pub fn node_id(&self) -> String {
+        self.state
+            .read()
+            .map(|g| g.node_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Updates advertised presence when Host starts or stops sharing.
+    pub fn set_host_mode(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        tls: bool,
+        pin_required: bool,
+        url: String,
+        transport: String,
+    ) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.role = "host".to_string();
+            guard.ip = ip;
+            guard.port = port;
+            guard.tls = tls;
+            guard.pin_required = pin_required;
+            guard.url = url;
+            guard.transport = transport;
+        }
+        self.refresh_mdns();
+    }
+
+    /// Reverts advertised presence back to Client mode when Host stops.
+    pub fn set_client_mode(&self) {
+        let interfaces = detect_local_ips();
+        let primary = interfaces.first();
+        if let Ok(mut guard) = self.state.write() {
+            guard.role = "client".to_string();
+            guard.port = 0;
+            guard.tls = false;
+            guard.pin_required = false;
+            guard.url.clear();
+            if let Some(p) = primary {
+                guard.ip = p.ip;
+                guard.transport = p.transport.clone();
+            }
+        }
+        self.refresh_mdns();
+    }
+
+    fn refresh_mdns(&self) {
+        let Some(ref daemon) = self.mdns_daemon else {
+            return;
+        };
+        if let Ok(mut prev) = self.mdns_fullname.write() {
+            if let Some(old_name) = prev.take() {
+                let _ = daemon.unregister(&old_name);
+            }
+            if let Ok(ann) = self.state.read() {
+                let short_id: String = ann.node_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+                let instance = format!("KirimYak-{short_id}-{}", ann.role);
+                let host_fqdn = format!("kirimyak-{short_id}.local.");
+                let port_str = ann.port.to_string();
+                let props = [
+                    ("app", "KirimYak"),
+                    ("node_id", ann.node_id.as_str()),
+                    ("device", ann.device_name.as_str()),
+                    ("role", ann.role.as_str()),
+                    ("transport", ann.transport.as_str()),
+                    ("tls", if ann.tls { "1" } else { "0" }),
+                    ("pin", if ann.pin_required { "1" } else { "0" }),
+                    ("host_port", port_str.as_str()),
+                ];
+                let mdns_port = if ann.port > 0 { ann.port } else { KIRIMYAK_DISCOVERY_PORT };
+                if let Ok(info) = ServiceInfo::new(
+                    KIRIMYAK_MDNS_SERVICE_TYPE,
+                    &instance,
+                    &host_fqdn,
+                    ann.ip,
+                    mdns_port,
+                    &props[..],
+                ) {
+                    let full = info.get_fullname().to_string();
+                    if daemon.register(info).is_ok() {
+                        *prev = Some(full);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PeerPresenceService {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(ref daemon) = self.mdns_daemon {
+            if let Ok(mut prev) = self.mdns_fullname.write() {
+                if let Some(full) = prev.take() {
+                    let _ = daemon.unregister(&full);
+                }
+            }
+            let _ = daemon.shutdown();
+        }
+    }
+}
+
+fn bind_udp_discovery_socket(port: u16) -> Result<UdpSocket, KirimYakError> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_broadcast(true);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
 }
 
 /// Connected Android USB device detected via ADB for high-speed wired cable transfer.
@@ -156,7 +382,7 @@ pub struct MdnsHandle {
 }
 
 impl MdnsHandle {
-    /// Registers KirimYak via mDNS on the local network.
+    /// Registers KirimYak via mDNS on the local network with a unique instance hostname.
     pub fn register(
         instance_name: &str,
         device_name: &str,
@@ -168,9 +394,20 @@ impl MdnsHandle {
         let daemon =
             ServiceDaemon::new().map_err(|e| KirimYakError::Discovery(e.to_string()))?;
 
+        let safe_host: String = instance_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let host_fqdn = if safe_host.is_empty() {
+            format!("kirimyak-{port}.local.")
+        } else {
+            format!("{safe_host}.local.")
+        };
+
         let properties = [
             ("app", "KirimYak"),
             ("device", device_name),
+            ("role", "host"),
             ("tls", if tls { "1" } else { "0" }),
             ("pin", if pin_required { "1" } else { "0" }),
             ("proto", "http-file-manager"),
@@ -179,7 +416,7 @@ impl MdnsHandle {
         let service_info = ServiceInfo::new(
             KIRIMYAK_MDNS_SERVICE_TYPE,
             instance_name,
-            "kirimyak.local.",
+            &host_fqdn,
             ip,
             port,
             &properties[..],
@@ -201,21 +438,118 @@ impl MdnsHandle {
     }
 }
 
-/// Discovers nearby KirimYak Host instances on the local Wi-Fi/Hotspot/Cable network via mDNS.
-pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPeer>, KirimYakError> {
+fn udp_probe_peers(wait_ms: u64, ignore_node_id: Option<&str>) -> Vec<DiscoveredPeer> {
+    let Ok(sock) = bind_udp_discovery_socket(0) else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(180)));
+
+    let mut targets: Vec<SocketAddr> = vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), KIRIMYAK_DISCOVERY_PORT),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), KIRIMYAK_DISCOVERY_PORT),
+    ];
+    for iface in detect_local_ips() {
+        if let IpAddr::V4(v4) = iface.ip {
+            let [a, b, c, _] = v4.octets();
+            let subnet_bcast = IpAddr::V4(Ipv4Addr::new(a, b, c, 255));
+            let addr = SocketAddr::new(subnet_bcast, KIRIMYAK_DISCOVERY_PORT);
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
+        }
+    }
+
+    for target in &targets {
+        let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, target);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms.min(1200));
+    let mut found: Vec<DiscoveredPeer> = Vec::new();
+    let mut buf = [0u8; 2048];
+
+    while std::time::Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                let Ok(ann) = serde_json::from_slice::<PresenceAnnouncement>(&buf[..len]) else {
+                    continue;
+                };
+                if ann.app != "KirimYak" {
+                    continue;
+                }
+                if let Some(self_id) = ignore_node_id {
+                    if ann.node_id == self_id {
+                        continue;
+                    }
+                }
+                let effective_ip = if ann.ip.is_loopback() || ann.ip.is_unspecified() {
+                    src.ip()
+                } else {
+                    ann.ip
+                };
+                let scheme = if ann.tls { "https" } else { "http" };
+                let url = if ann.port > 0 {
+                    format!("{scheme}://{effective_ip}:{}/", ann.port)
+                } else {
+                    String::new()
+                };
+                if !found.iter().any(|p| p.node_id == ann.node_id || (p.ip == effective_ip && p.port == ann.port && p.role == ann.role)) {
+                    found.push(DiscoveredPeer {
+                        node_id: ann.node_id,
+                        instance_name: format!("{} ({})", ann.device_name, ann.role),
+                        device_name: ann.device_name,
+                        role: ann.role,
+                        ip: effective_ip,
+                        port: ann.port,
+                        tls: ann.tls,
+                        pin_required: ann.pin_required,
+                        url,
+                        transport: ann.transport,
+                        discovery_source: "udp".to_string(),
+                    });
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    found
+}
+
+/// Discovers nearby KirimYak devices (both Host and Client) via simultaneous UDP broadcast + mDNS.
+pub async fn discover_kirimyak_peers(
+    timeout_ms: u64,
+    ignore_node_id: Option<String>,
+) -> Result<Vec<DiscoveredPeer>, KirimYakError> {
     let wait_ms = timeout_ms.clamp(400, 6000);
-    tokio::task::spawn_blocking(move || -> Result<Vec<DiscoveredPeer>, KirimYakError> {
-        let daemon = ServiceDaemon::new().map_err(|e| KirimYakError::Discovery(e.to_string()))?;
-        let receiver = daemon
-            .browse(KIRIMYAK_MDNS_SERVICE_TYPE)
-            .map_err(|e| KirimYakError::Discovery(e.to_string()))?;
+    let ignore_for_udp = ignore_node_id.clone();
+
+    let udp_task = tokio::task::spawn_blocking(move || udp_probe_peers(wait_ms, ignore_for_udp.as_deref()));
+
+    let mdns_task = tokio::task::spawn_blocking(move || -> Vec<DiscoveredPeer> {
+        let Ok(daemon) = ServiceDaemon::new() else {
+            return Vec::new();
+        };
+        let Ok(receiver) = daemon.browse(KIRIMYAK_MDNS_SERVICE_TYPE) else {
+            let _ = daemon.shutdown();
+            return Vec::new();
+        };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let mut peers: Vec<DiscoveredPeer> = Vec::new();
 
         while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-            match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(250))) {
+            match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(200))) {
                 Ok(MdnsServiceEvent::ServiceResolved(info)) => {
+                    let node_id = info
+                        .get_property_val_str("node_id")
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    if let Some(ref self_id) = ignore_node_id {
+                        if !node_id.is_empty() && &node_id == self_id {
+                            continue;
+                        }
+                    }
+
                     let ip = info
                         .get_addresses_v4()
                         .into_iter()
@@ -225,7 +559,15 @@ pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPe
                     let Some(ip) = ip else {
                         continue;
                     };
-                    let port = info.get_port();
+
+                    let role = info
+                        .get_property_val_str("role")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "host".to_string());
+                    let host_port = info
+                        .get_property_val_str("host_port")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or_else(|| if role == "client" { 0 } else { info.get_port() });
                     let tls = info
                         .get_property_val_str("tls")
                         .map(|v| v == "1")
@@ -238,8 +580,16 @@ pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPe
                         .get_property_val_str("device")
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| info.get_hostname().trim_end_matches('.').to_string());
+                    let transport = info
+                        .get_property_val_str("transport")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "wifi".to_string());
                     let scheme = if tls { "https" } else { "http" };
-                    let url = format!("{scheme}://{ip}:{port}/");
+                    let url = if host_port > 0 {
+                        format!("{scheme}://{ip}:{host_port}/")
+                    } else {
+                        String::new()
+                    };
                     let instance_name = info
                         .get_fullname()
                         .split('.')
@@ -247,15 +597,19 @@ pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPe
                         .unwrap_or("KirimYak")
                         .to_string();
 
-                    if !peers.iter().any(|p| p.ip == ip && p.port == port) {
+                    if !peers.iter().any(|p| p.ip == ip && p.port == host_port && p.role == role) {
                         peers.push(DiscoveredPeer {
+                            node_id,
                             instance_name,
                             device_name,
+                            role,
                             ip,
-                            port,
+                            port: host_port,
                             tls,
                             pin_required,
                             url,
+                            transport,
+                            discovery_source: "mdns".to_string(),
                         });
                     }
                 }
@@ -271,10 +625,30 @@ pub async fn discover_kirimyak_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPe
 
         let _ = daemon.stop_browse(KIRIMYAK_MDNS_SERVICE_TYPE);
         let _ = daemon.shutdown();
-        Ok(peers)
-    })
-    .await
-    .map_err(|e| KirimYakError::Discovery(e.to_string()))?
+        peers
+    });
+
+    let (udp_res, mdns_res) = tokio::join!(udp_task, mdns_task);
+    let mut merged = udp_res.unwrap_or_default();
+    for peer in mdns_res.unwrap_or_default() {
+        if let Some(existing) = merged.iter_mut().find(|p| {
+            (!p.node_id.is_empty() && p.node_id == peer.node_id)
+                || (p.ip == peer.ip && p.port == peer.port && p.role == peer.role)
+        }) {
+            existing.discovery_source = "udp+mdns".to_string();
+        } else {
+            merged.push(peer);
+        }
+    }
+
+    // Prioritize active hosts first, then client devices.
+    merged.sort_by(|a, b| {
+        let a_host = a.role == "host";
+        let b_host = b.role == "host";
+        b_host.cmp(&a_host).then_with(|| a.device_name.cmp(&b.device_name))
+    });
+
+    Ok(merged)
 }
 
 /// Resolves the `adb` binary path on Desktop platforms.
@@ -943,5 +1317,20 @@ mod tests {
             expected_hash.unwrap(),
             hex::encode(Sha256::digest(&reassembled))
         );
+    }
+
+    #[test]
+    fn unique_mdns_registration_and_client_presence_state() {
+        let presence = PeerPresenceService::start("node-test-1".into(), "TestPhone".into());
+        assert_eq!(presence.node_id(), "node-test-1");
+        presence.set_host_mode(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            8443,
+            false,
+            true,
+            "http://192.168.1.20:8443/".into(),
+            "wifi".into(),
+        );
+        presence.set_client_mode();
     }
 }

@@ -1,23 +1,30 @@
 use std::{
+    io::SeekFrom,
     path::Path,
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{future::try_join_all, stream, StreamExt};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::{multipart, Body, Client};
+use reqwest::{
+    header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE, USER_AGENT},
+    multipart, Body, Client,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    fs::File,
-    io::{AsyncWriteExt, BufWriter},
+    fs::{File, OpenOptions},
+    io::{AsyncSeekExt, AsyncWriteExt, BufWriter},
 };
 use tokio_util::io::ReaderStream;
 
-use crate::{error::KirimYakError, fs_ops::DirectoryListing};
+use crate::{error::KirimYakError, fs_ops::{compute_file_sha256, DirectoryListing}};
 
-const PEER_BUFFER_SIZE: usize = 1024 * 1024;
+const PEER_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+const PARALLEL_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const PARALLEL_STREAMS: usize = 4;
 
 /// Remote peer session metadata returned after connecting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,9 +76,25 @@ fn build_high_speed_client() -> Result<Client, KirimYakError> {
     Client::builder()
         .danger_accept_invalid_certs(true)
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| KirimYakError::Internal(format!("Failed to build HTTP client: {e}")))
+}
+
+fn local_client_label() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "android") {
+                "Android KirimYak App".to_string()
+            } else {
+                "Desktop KirimYak App".to_string()
+            }
+        })
 }
 
 fn parse_peer_input(raw_url: &str) -> Result<(String, Option<String>), KirimYakError> {
@@ -141,8 +164,11 @@ struct UploadedItem {
 #[derive(Deserialize)]
 struct SpeedUploadBody {
     bytes: u64,
+    #[allow(dead_code)]
     duration_ms: u64,
+    #[allow(dead_code)]
     mbps: f64,
+    #[allow(dead_code)]
     mib_per_sec: f64,
 }
 
@@ -189,13 +215,17 @@ impl PeerConnection {
     pub async fn connect(raw_url: &str, pin: Option<&str>) -> Result<Self, KirimYakError> {
         let (base_url, url_token) = parse_peer_input(raw_url)?;
         let client = build_high_speed_client()?;
+        let client_label = local_client_label();
 
         let pin_clean = pin.map(str::trim).filter(|s| !s.is_empty());
         let auth_res = client
             .post(format!("{base_url}/api/auth"))
+            .header(USER_AGENT, format!("KirimYakApp/1.0 ({client_label})"))
             .json(&serde_json::json!({
                 "token": url_token,
                 "pin": pin_clean,
+                "client_name": client_label,
+                "client_role": "app",
             }))
             .send()
             .await
@@ -266,7 +296,8 @@ impl PeerConnection {
         Ok(wire.into())
     }
 
-    /// Streams a file from the remote peer directly into `local_dest_dir` with 1 MiB buffered I/O.
+    /// Streams a file from the remote peer directly into `local_dest_dir`.
+    /// Uses 4 parallel HTTP Range streams for files >= 8 MiB to saturate Wi-Fi / LAN / USB links.
     pub async fn download_file(
         &self,
         remote_path: &str,
@@ -304,14 +335,80 @@ impl PeerConnection {
 
         let temp_path = local_dest_dir.join(format!(".kirimyak-dl-{}", uuid::Uuid::new_v4()));
         let encoded = utf8_percent_encode(remote_path, NON_ALPHANUMERIC).to_string();
+        let download_url = format!("{}/api/download?path={encoded}", self.info.base_url);
 
         let started = Instant::now();
+
+        // Probe file size and range capability via HEAD.
+        let head_res = self
+            .client
+            .head(&download_url)
+            .bearer_auth(&self.info.token)
+            .send()
+            .await
+            .ok();
+
+        let (remote_size, supports_ranges) = head_res
+            .as_ref()
+            .filter(|r| r.status().is_success())
+            .map(|r| {
+                let len = r
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let ranges = r
+                    .headers()
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.eq_ignore_ascii_case("bytes"))
+                    .unwrap_or(false);
+                (len, ranges)
+            })
+            .unwrap_or((0, false));
+
+        let (total_bytes, sha256) = if supports_ranges && remote_size >= PARALLEL_THRESHOLD_BYTES {
+            let res = self
+                .download_parallel_ranges(&download_url, &temp_path, remote_size)
+                .await;
+            if let Err(err) = res {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(err);
+            }
+            let hash = compute_file_sha256(&temp_path).await?;
+            (remote_size, hash)
+        } else {
+            self.download_single_stream(&download_url, &temp_path)
+                .await?
+        };
+
+        tokio::fs::rename(&temp_path, &target_path).await?;
+        let elapsed = started.elapsed();
+        let (mbps, mib_per_sec) = compute_speed(total_bytes, elapsed.as_secs_f64());
+
+        Ok(PeerTransferResult {
+            file_name: target_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(file_name),
+            path: target_path.display().to_string(),
+            bytes: total_bytes,
+            sha256,
+            duration_ms: elapsed.as_millis() as u64,
+            mbps,
+            mib_per_sec,
+        })
+    }
+
+    async fn download_single_stream(
+        &self,
+        download_url: &str,
+        temp_path: &Path,
+    ) -> Result<(u64, String), KirimYakError> {
         let res = self
             .client
-            .get(format!(
-                "{}/api/download?path={encoded}",
-                self.info.base_url
-            ))
+            .get(download_url)
             .bearer_auth(&self.info.token)
             .send()
             .await
@@ -324,7 +421,7 @@ impl PeerConnection {
             )));
         }
 
-        let file = File::create(&temp_path).await?;
+        let file = File::create(temp_path).await?;
         let mut writer = BufWriter::with_capacity(PEER_BUFFER_SIZE, file);
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
@@ -346,27 +443,76 @@ impl PeerConnection {
         .await;
 
         if let Err(err) = copy_res {
-            let _ = tokio::fs::remove_file(&temp_path).await;
+            let _ = tokio::fs::remove_file(temp_path).await;
             return Err(err);
         }
 
-        tokio::fs::rename(&temp_path, &target_path).await?;
-        let elapsed = started.elapsed();
-        let (mbps, mib_per_sec) = compute_speed(total_bytes, elapsed.as_secs_f64());
-        let sha256 = hex::encode(hasher.finalize());
+        Ok((total_bytes, hex::encode(hasher.finalize())))
+    }
 
-        Ok(PeerTransferResult {
-            file_name: target_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or(file_name),
-            path: target_path.display().to_string(),
-            bytes: total_bytes,
-            sha256,
-            duration_ms: elapsed.as_millis() as u64,
-            mbps,
-            mib_per_sec,
-        })
+    async fn download_parallel_ranges(
+        &self,
+        download_url: &str,
+        temp_path: &Path,
+        total_len: u64,
+    ) -> Result<(), KirimYakError> {
+        {
+            let file = File::create(temp_path).await?;
+            file.set_len(total_len).await?;
+        }
+
+        let part_size = total_len.div_ceil(PARALLEL_STREAMS as u64);
+        let mut tasks = Vec::with_capacity(PARALLEL_STREAMS);
+
+        for idx in 0..PARALLEL_STREAMS {
+            let start = idx as u64 * part_size;
+            if start >= total_len {
+                break;
+            }
+            let end = ((idx as u64 + 1) * part_size - 1).min(total_len - 1);
+            let client = self.client.clone();
+            let url = download_url.to_string();
+            let token = self.info.token.clone();
+            let path = temp_path.to_path_buf();
+
+            tasks.push(tokio::spawn(async move {
+                let res = client
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .header(RANGE, format!("bytes={start}-{end}"))
+                    .send()
+                    .await
+                    .map_err(|e| KirimYakError::Discovery(format!("Parallel range error: {e}")))?;
+
+                if !res.status().is_success() {
+                    return Err(KirimYakError::Discovery(format!(
+                        "Parallel range HTTP {}",
+                        res.status()
+                    )));
+                }
+
+                let mut file = OpenOptions::new().write(true).open(&path).await?;
+                file.seek(SeekFrom::Start(start)).await?;
+                let mut writer = BufWriter::with_capacity(PEER_BUFFER_SIZE, file);
+                let mut stream = res.bytes_stream();
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res.map_err(|e| {
+                        KirimYakError::Discovery(format!("Stream terputus: {e}"))
+                    })?;
+                    writer.write_all(&chunk).await?;
+                }
+                writer.flush().await?;
+                Ok::<(), KirimYakError>(())
+            }));
+        }
+
+        let results = try_join_all(tasks)
+            .await
+            .map_err(|e| KirimYakError::Internal(format!("Parallel download task error: {e}")))?;
+        for r in results {
+            r?;
+        }
+        Ok(())
     }
 
     /// Streams a local file directly into the remote peer's shared folder at high speed.
@@ -434,7 +580,7 @@ impl PeerConnection {
         })
     }
 
-    /// Runs a live network throughput & latency benchmark (Ping, Download, Upload) against the peer.
+    /// Runs a multi-stream parallel network throughput & latency benchmark against the peer.
     pub async fn run_speedtest(&self, payload_mb: u64) -> Result<SpeedTestResult, KirimYakError> {
         let mb = payload_mb.clamp(4, 256);
 
@@ -469,67 +615,95 @@ impl PeerConnection {
             0.0
         };
 
-        // 2. Download Throughput
+        // 2. Parallel Multi-Stream Download Throughput
+        let streams = if mb >= 8 { PARALLEL_STREAMS } else { 1 };
+        let per_stream_mb = (mb / streams as u64).max(1);
+        let actual_dl_mb = per_stream_mb * streams as u64;
+
         let dl_t0 = Instant::now();
-        let dl_res = self
-            .client
-            .get(format!(
-                "{}/api/speedtest/download?mb={mb}",
+        let mut dl_tasks = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let client = self.client.clone();
+            let url = format!(
+                "{}/api/speedtest/download?mb={per_stream_mb}",
                 self.info.base_url
-            ))
-            .bearer_auth(&self.info.token)
-            .send()
+            );
+            let token = self.info.token.clone();
+            dl_tasks.push(tokio::spawn(async move {
+                let res = client
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .map_err(|e| KirimYakError::Discovery(format!("Speedtest download failed: {e}")))?;
+                let mut count: u64 = 0;
+                let mut s = res.bytes_stream();
+                while let Some(chunk) = s.next().await {
+                    let b = chunk.map_err(|e| {
+                        KirimYakError::Discovery(format!("Speedtest download stream error: {e}"))
+                    })?;
+                    count += b.len() as u64;
+                }
+                Ok::<u64, KirimYakError>(count)
+            }));
+        }
+        let dl_counts = try_join_all(dl_tasks)
             .await
-            .map_err(|e| KirimYakError::Discovery(format!("Speedtest download failed: {e}")))?;
+            .map_err(|e| KirimYakError::Internal(e.to_string()))?;
         let mut dl_bytes: u64 = 0;
-        let mut dl_stream = dl_res.bytes_stream();
-        while let Some(chunk) = dl_stream.next().await {
-            let b = chunk
-                .map_err(|e| KirimYakError::Discovery(format!("Speedtest download stream error: {e}")))?;
-            dl_bytes += b.len() as u64;
+        for c in dl_counts {
+            dl_bytes += c?;
         }
         let dl_elapsed = dl_t0.elapsed();
         let (download_mbps, download_mib_s) = compute_speed(dl_bytes, dl_elapsed.as_secs_f64());
 
-        // 3. Upload Throughput (streaming pre-allocated 1 MiB zero-copy chunks)
-        let chunk_block = Bytes::from(vec![0x5Au8; PEER_BUFFER_SIZE]);
-        let chunks_remaining = mb as usize;
-        let upload_stream = stream::iter((0..chunks_remaining).map(move |_| {
-            Ok::<Bytes, std::io::Error>(chunk_block.clone())
-        }));
+        // 3. Parallel Multi-Stream Upload Throughput (zero-copy 2 MiB chunks)
+        let chunk_block = Arc::new(Bytes::from(vec![0x5Au8; PEER_BUFFER_SIZE]));
+        let chunks_per_stream = (per_stream_mb as usize * 1024 * 1024) / PEER_BUFFER_SIZE;
         let ul_t0 = Instant::now();
-        let ul_res = self
-            .client
-            .post(format!("{}/api/speedtest/upload", self.info.base_url))
-            .bearer_auth(&self.info.token)
-            .body(Body::wrap_stream(upload_stream))
-            .send()
+        let mut ul_tasks = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let client = self.client.clone();
+            let url = format!("{}/api/speedtest/upload", self.info.base_url);
+            let token = self.info.token.clone();
+            let block = chunk_block.clone();
+            ul_tasks.push(tokio::spawn(async move {
+                let upload_stream = stream::iter((0..chunks_per_stream.max(1)).map(move |_| {
+                    Ok::<Bytes, std::io::Error>((*block).clone())
+                }));
+                let res = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .body(Body::wrap_stream(upload_stream))
+                    .send()
+                    .await
+                    .map_err(|e| KirimYakError::Discovery(format!("Speedtest upload failed: {e}")))?;
+                let body: SpeedUploadBody = res.json().await.map_err(|e| {
+                    KirimYakError::Internal(format!("Invalid speedtest upload response: {e}"))
+                })?;
+                Ok::<u64, KirimYakError>(body.bytes)
+            }));
+        }
+        let ul_counts = try_join_all(ul_tasks)
             .await
-            .map_err(|e| KirimYakError::Discovery(format!("Speedtest upload failed: {e}")))?;
+            .map_err(|e| KirimYakError::Internal(e.to_string()))?;
+        let mut ul_bytes: u64 = 0;
+        for c in ul_counts {
+            ul_bytes += c?;
+        }
         let ul_elapsed = ul_t0.elapsed();
-
-        let ul_body: SpeedUploadBody = ul_res
-            .json()
-            .await
-            .map_err(|e| KirimYakError::Internal(format!("Invalid speedtest upload response: {e}")))?;
-
-        let (upload_mbps, upload_mib_s) = if ul_elapsed.as_secs_f64() > 0.001 {
-            compute_speed(ul_body.bytes, ul_elapsed.as_secs_f64())
-        } else {
-            (ul_body.mbps, ul_body.mib_per_sec)
-        };
-        let _ = ul_body.duration_ms;
+        let (upload_mbps, upload_mib_s) = compute_speed(ul_bytes, ul_elapsed.as_secs_f64());
 
         Ok(SpeedTestResult {
             target_url: self.info.base_url.clone(),
-            payload_mb: mb,
+            payload_mb: actual_dl_mb,
             ping_ms,
             jitter_ms,
             download_bytes: dl_bytes,
             download_ms: dl_elapsed.as_millis() as u64,
             download_mbps,
             download_mib_s,
-            upload_bytes: ul_body.bytes,
+            upload_bytes: ul_bytes,
             upload_ms: ul_elapsed.as_millis() as u64,
             upload_mbps,
             upload_mib_s,

@@ -15,7 +15,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{error::KirimYakError, path_guard::PathGuard};
 
-const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+const STREAM_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// Compression strategy for Auto-ZIP bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

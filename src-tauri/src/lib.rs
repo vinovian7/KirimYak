@@ -1,10 +1,11 @@
-use std::{net::IpAddr, path::PathBuf};
+use std::{net::IpAddr, path::PathBuf, sync::Arc};
 
 use kirimyak_core::{
-    detect_adb_devices, detect_local_ips, discover_kirimyak_peers, probe_ble_status,
-    scan_ble_devices, setup_adb_cable_bridge, AdbDeviceInfo, CableBridgeInfo, DirectoryListing,
-    DiscoveredBleDevice, DiscoveredPeer, KirimYakServer, NetworkInterfaceInfo, PeerConnection,
-    PeerSessionInfo, PeerTransferResult, ServerConfig, ServerHandle, SessionInfo, SpeedTestResult,
+    detect_adb_devices, detect_device_name, detect_local_ips, discover_kirimyak_peers,
+    probe_ble_status, scan_ble_devices, setup_adb_cable_bridge, AdbDeviceInfo, CableBridgeInfo,
+    ConnectedClientInfo, DirectoryListing, DiscoveredBleDevice, DiscoveredPeer, KirimYakServer,
+    NetworkInterfaceInfo, PeerConnection, PeerPresenceService, PeerSessionInfo, PeerTransferResult,
+    ServerConfig, ServerHandle, SessionInfo, SpeedTestResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -13,6 +14,7 @@ use tokio::sync::Mutex;
 struct HostState {
     active_server: Mutex<Option<ServerHandle>>,
     active_peer: Mutex<Option<PeerConnection>>,
+    presence: Arc<PeerPresenceService>,
 }
 
 #[derive(Serialize)]
@@ -267,6 +269,21 @@ async fn start_sharing(
     let handle = KirimYakServer::start(cfg).await.map_err(|e| e.to_string())?;
     let info = handle.info.clone();
 
+    let transport = info
+        .interfaces
+        .iter()
+        .find(|i| i.ip == info.ip)
+        .map(|i| i.transport.clone())
+        .unwrap_or_else(|| "wifi".to_string());
+    state.presence.set_host_mode(
+        info.ip,
+        info.port,
+        info.tls_enabled,
+        info.pin.is_some(),
+        info.url.clone(),
+        transport,
+    );
+
     let mut rx = handle.subscribe_events();
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -285,7 +302,17 @@ async fn stop_sharing(state: State<'_, HostState>) -> Result<(), String> {
     if let Some(handle) = guard.take() {
         handle.stop("Stopped by Host user").await;
     }
+    state.presence.set_client_mode();
     Ok(())
+}
+
+#[tauri::command]
+async fn get_connected_clients(state: State<'_, HostState>) -> Result<Vec<ConnectedClientInfo>, String> {
+    let guard = state.active_server.lock().await;
+    Ok(guard
+        .as_ref()
+        .map(|h| h.connected_clients())
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -306,8 +333,11 @@ async fn scan_ble_peers(duration_ms: Option<u64>) -> Result<Vec<DiscoveredBleDev
 }
 
 #[tauri::command]
-async fn discover_peers(timeout_ms: Option<u64>) -> Result<Vec<DiscoveredPeer>, String> {
-    discover_kirimyak_peers(timeout_ms.unwrap_or(2200))
+async fn discover_peers(
+    state: State<'_, HostState>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<DiscoveredPeer>, String> {
+    discover_kirimyak_peers(timeout_ms.unwrap_or(2200), Some(state.presence.node_id()))
         .await
         .map_err(|e| e.to_string())
 }
@@ -446,12 +476,22 @@ async fn run_speedtest_benchmark(
 /// Entry point shared across Desktop (Windows/Linux/macOS) and Mobile (Android/iOS).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let node_id = format!(
+        "ky-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let presence = PeerPresenceService::start(node_id, detect_device_name());
+
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(HostState {
             active_server: Mutex::new(None),
             active_peer: Mutex::new(None),
+            presence,
         })
         .invoke_handler(tauri::generate_handler![
             get_host_defaults,
@@ -459,6 +499,7 @@ pub fn run() {
             list_host_directories,
             start_sharing,
             stop_sharing,
+            get_connected_clients,
             set_shared_clipboard,
             scan_ble_peers,
             discover_peers,

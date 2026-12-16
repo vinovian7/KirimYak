@@ -258,11 +258,24 @@ class MainActivity : TauriActivity() {
     print(f"Updated {MAIN_ACTIVITY_FILE}")
 
 
+def configure_android_icon_background() -> None:
+    bg_file = ANDROID_DIR / "app" / "src" / "main" / "res" / "values" / "ic_launcher_background.xml"
+    bg_file.parent.mkdir(parents=True, exist_ok=True)
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0F766E</color>
+</resources>
+"""
+    bg_file.write_text(xml, encoding="utf-8")
+    print(f"Updated {bg_file}")
+
+
 def main() -> None:
     configure_gradle()
     configure_proguard()
     configure_manifest()
     configure_main_activity()
+    configure_android_icon_background()
 
 
 if __name__ == "__main__":

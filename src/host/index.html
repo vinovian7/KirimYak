@@ -163,6 +163,19 @@
                 <code id="tls-fp-display" class="fp-code">-</code>
               </details>
             </div>
+
+            <hr class="divider" />
+
+            <div class="panel-head">
+              <div>
+                <h3>Perangkat Client Terhubung</h3>
+                <p class="muted small">HP / Laptop yang sedang mengakses Host ini.</p>
+              </div>
+              <button id="refresh-clients-btn" class="btn btn-ghost btn-sm" type="button">Segarkan</button>
+            </div>
+            <div id="connected-clients-list" class="ble-list">
+              <div class="muted small">Belum ada client terhubung.</div>
+            </div>
           </section>
         </div>
       </main>
@@ -178,6 +191,7 @@
               </div>
               <div class="btn-group">
                 <button id="scan-peers-btn" class="btn btn-primary btn-sm" type="button">Pindai Peer</button>
+                <button id="p2p-expose-self-btn" class="btn btn-ghost btn-sm" type="button">Bagikan Storage Saya</button>
                 <button id="adb-forward-btn" class="btn btn-ghost btn-sm" type="button">Kabel USB (ADB)</button>
               </div>
             </div>
